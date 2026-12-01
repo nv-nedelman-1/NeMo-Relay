@@ -72,6 +72,76 @@ fn activation_snapshots_use_the_configured_parent_directory() {
     assert!(snapshots.is_dir());
 }
 
+#[cfg(windows)]
+#[test]
+fn python_snapshot_paths_enforce_the_windows_utf16_limit_without_verbatim_prefixes() {
+    for (prefix, ordinary_prefix_length) in [
+        (r"C:\", 3),
+        (r"\\?\C:\", 3),
+        (r"\\server\share\", 15),
+        (r"\\?\UNC\server\share\", 15),
+    ] {
+        let path = format!("{prefix}{}", "a".repeat(259 - ordinary_prefix_length));
+        validate_windows_python_snapshot_path(Path::new(&path)).unwrap();
+        let error = validate_windows_python_snapshot_path(Path::new(&(path + "a")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("260 UTF-16 code units"), "{error}");
+        assert!(error.contains(ACTIVATION_SNAPSHOT_DIR_ENV), "{error}");
+        assert!(error.contains("LongPathsEnabled"), "{error}");
+    }
+    // Non-BMP characters occupy two UTF-16 code units each.
+    let path = format!("C:\\{}", "\u{1f980}".repeat(128));
+    validate_windows_python_snapshot_path(Path::new(&path)).unwrap();
+    assert!(validate_windows_python_snapshot_path(Path::new(&(path + "a"))).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn python_snapshot_copy_reports_overlong_paths_and_accepts_a_shorter_parent() {
+    if windows_long_paths_enabled() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("diagnostics_pb2.py"), b"# fixture").unwrap();
+    // Rust's verbatim paths can copy this tree even with LongPathsEnabled=0.
+    let parent = temp.path().canonicalize().unwrap();
+    let long_destination = parent.join("s".repeat(180)).join("t".repeat(80));
+    let error = copy_snapshot_directory(
+        &source,
+        &long_destination,
+        &mut HashMap::new(),
+        &mut SnapshotBudget::default(),
+        true,
+        &mut Vec::new(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("Python worker activation snapshot path too long"),
+        "{error}"
+    );
+    assert!(error.contains("diagnostics_pb2.py"), "{error}");
+    assert!(error.contains(ACTIVATION_SNAPSHOT_DIR_ENV), "{error}");
+
+    let destination = parent.join("short");
+    copy_snapshot_directory(
+        &source,
+        &destination,
+        &mut HashMap::new(),
+        &mut SnapshotBudget::default(),
+        true,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(destination.join("diagnostics_pb2.py")).unwrap(),
+        b"# fixture"
+    );
+}
+
 #[test]
 fn hydration_adds_the_effective_plugin_to_its_own_lifecycle_scope() {
     let temp = tempfile::tempdir().unwrap();
@@ -3896,6 +3966,77 @@ fn scoped_list_and_remove_reject_conflicting_scope_flags() {
     )
     .unwrap_err();
     assert!(remove_error.to_string().contains("choose only one"));
+}
+
+#[test]
+fn validate_path_reports_native_api_compatibility_in_text_and_json() {
+    let temp = tempfile::tempdir().unwrap();
+    let _env = EnvScope::hermetic(&temp);
+    let _cwd = CurrentDirGuard::enter(temp.path());
+    let plugin_dir = temp.path().join("plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let id = "acme.native-validation";
+    let manifest_path = write_native_dynamic_manifest(&plugin_dir, id);
+    let original = std::fs::read_to_string(&manifest_path).unwrap();
+    let mut resolved = ResolvedConfig::default();
+    allow_unsigned_test_plugins(&mut resolved);
+
+    for (api, supported) in [
+        ("v1.0", true),
+        ("1", false),
+        ("v1.1", false),
+        ("v2.0", false),
+    ] {
+        std::fs::write(
+            &manifest_path,
+            original.replace("native_api = \"v1.0\"", &format!("native_api = {api:?}")),
+        )
+        .unwrap();
+        let (manifest, manifest_ref) =
+            load_manifest_for_action("validate", &manifest_path).unwrap();
+        let policy =
+            evaluate_dynamic_plugin_host_policy(&resolved.dynamic_plugin_policy, &manifest);
+        let trust = evaluate_dynamic_plugin_trust(&manifest, &manifest_ref, &policy);
+        assert!(policy.policy_satisfied);
+        assert!(trust.is_satisfied());
+        let response = serde_json::to_value(validate_success(ValidateResponseInput {
+            command: "plugins validate",
+            target: Some(manifest_ref.as_str()),
+            target_kind: "path",
+            resolved_plugin_id: Some(id),
+            manifest: &manifest,
+            manifest_ref: &manifest_ref,
+            entry: None,
+            host_config: None,
+            policy: &policy,
+            trust: &trust,
+        }))
+        .unwrap();
+        let text = PluginValidationSummaryView {
+            manifest: &manifest,
+            manifest_ref: &manifest_ref,
+            entry: None,
+            host_config: None,
+            policy: &policy,
+            trust: &trust,
+        }
+        .to_string();
+
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["data"]["valid"], supported, "{api}: {response}");
+        if supported {
+            assert_eq!(response["data"]["errors"], serde_json::json!([]));
+            assert!(text.contains(&format!("Dynamic plugin '{id}' is valid.")));
+        } else {
+            let errors = response["data"]["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1, "{response}");
+            let error = errors[0].as_str().unwrap();
+            assert!(error.contains("native API"), "{error}");
+            assert!(error.contains(api), "{error}");
+            assert!(text.contains("has incompatible settings"), "{text}");
+            assert!(text.contains(error), "{text}");
+        }
+    }
 }
 
 #[test]

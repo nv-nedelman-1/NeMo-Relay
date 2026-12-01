@@ -52,21 +52,6 @@ type AcgStabilityThresholds = nemo_relay.AcgStabilityThresholds
 // AcgConfig configures the adaptive cache governor.
 type AcgConfig = nemo_relay.AcgConfig
 
-// ResponseCacheConfig configures the opt-in LLM response and tool-result cache.
-type ResponseCacheConfig = nemo_relay.ResponseCacheConfig
-
-// ResponseCacheBackendConfig selects the response-cache backend kind and options.
-type ResponseCacheBackendConfig = nemo_relay.ResponseCacheBackendConfig
-
-// ResponseCacheToolsConfig configures the opt-in tool-result cache surface.
-type ResponseCacheToolsConfig = nemo_relay.ResponseCacheToolsConfig
-
-// ResponseCacheToolClass is one tool caching class (also the shape of default).
-type ResponseCacheToolClass = nemo_relay.ResponseCacheToolClass
-
-// ResponseCacheToolOverride refines a single tool on top of its resolved class.
-type ResponseCacheToolOverride = nemo_relay.ResponseCacheToolOverride
-
 // CacheWriteTokenCounts is prompt-cache write tokens retained for one cache duration.
 type CacheWriteTokenCounts = nemo_relay.CacheWriteTokenCounts
 
@@ -131,27 +116,6 @@ func NewAcgConfig() AcgConfig {
 	return nemo_relay.NewAcgConfig()
 }
 
-// NewResponseCacheConfig returns default response cache settings. Set Namespace
-// to one cache trust domain before validation.
-func NewResponseCacheConfig() ResponseCacheConfig {
-	return nemo_relay.NewResponseCacheConfig()
-}
-
-// NewInMemoryResponseCacheBackend returns an in-memory response-cache backend spec.
-func NewInMemoryResponseCacheBackend() ResponseCacheBackendConfig {
-	return nemo_relay.NewInMemoryResponseCacheBackend()
-}
-
-// NewRedisResponseCacheBackend returns a Redis response-cache backend spec.
-func NewRedisResponseCacheBackend(url, keyPrefix string) ResponseCacheBackendConfig {
-	return nemo_relay.NewRedisResponseCacheBackend(url, keyPrefix)
-}
-
-// NewResponseCacheToolsConfig returns a default (disabled) tool-result cache config.
-func NewResponseCacheToolsConfig() ResponseCacheToolsConfig {
-	return nemo_relay.NewResponseCacheToolsConfig()
-}
-
 // NewComponentSpec wraps adaptive config as an enabled top-level adaptive component.
 func NewComponentSpec(config Config) ComponentSpec {
 	return nemo_relay.NewAdaptiveComponentSpec(config)
@@ -181,3 +145,39 @@ func BuildCacheTelemetryEvent(input CacheTelemetryEventInput) (*CacheTelemetryEv
 func SetLatencySensitivity(value uint32) error {
 	return nemo_relay.SetLatencySensitivity(value)
 }
+
+// CacheMissReasonKind mirrors the native cache telemetry contract.
+type CacheMissReasonKind = nemo_relay.CacheMissReasonKind
+
+// CacheMissReason mirrors the native cache telemetry contract.
+type CacheMissReason = nemo_relay.CacheMissReason
+
+// CacheMissEvidence mirrors the native cache telemetry contract.
+type CacheMissEvidence = nemo_relay.CacheMissEvidence
+
+// CacheMissDiagnosis mirrors the native cache telemetry contract.
+type CacheMissDiagnosis = nemo_relay.CacheMissDiagnosis
+
+// CacheMissPrefixMismatchEvidence mirrors the native cache telemetry contract.
+type CacheMissPrefixMismatchEvidence = nemo_relay.CacheMissPrefixMismatchEvidence
+
+// CacheMissBelowMinimumThresholdEvidence mirrors the native cache telemetry contract.
+type CacheMissBelowMinimumThresholdEvidence = nemo_relay.CacheMissBelowMinimumThresholdEvidence
+
+// CacheMissRetentionExpiredEvidence mirrors the native cache telemetry contract.
+type CacheMissRetentionExpiredEvidence = nemo_relay.CacheMissRetentionExpiredEvidence
+
+// CacheMissUnknownEvidence mirrors the native cache telemetry contract.
+type CacheMissUnknownEvidence = nemo_relay.CacheMissUnknownEvidence
+
+const (
+	CacheMissReasonPrefixMismatch        = nemo_relay.CacheMissReasonPrefixMismatch
+	CacheMissReasonBelowMinimumThreshold = nemo_relay.CacheMissReasonBelowMinimumThreshold
+	CacheMissReasonRetentionExpired      = nemo_relay.CacheMissReasonRetentionExpired
+	CacheMissReasonRoutingMismatch       = nemo_relay.CacheMissReasonRoutingMismatch
+	CacheMissReasonEvicted               = nemo_relay.CacheMissReasonEvicted
+	CacheMissReasonUnsupportedFeature    = nemo_relay.CacheMissReasonUnsupportedFeature
+	CacheMissReasonColdStart             = nemo_relay.CacheMissReasonColdStart
+	CacheMissReasonUnknown               = nemo_relay.CacheMissReasonUnknown
+	CacheMissReasonOther                 = nemo_relay.CacheMissReasonOther
+)

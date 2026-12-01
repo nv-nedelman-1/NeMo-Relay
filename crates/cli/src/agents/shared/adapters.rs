@@ -746,6 +746,17 @@ fn common_tool_event_with_fallback(
         .unwrap_or_else(|| "unknown_tool".to_string());
     let mut metadata = session.metadata;
     apply_mcp_tool_metadata(&mut metadata, kind, &tool_name);
+    if kind == AgentKind::Pi
+        && let Some(parent_id) = payload.get("parent_tool_call_id").and_then(Value::as_str)
+        && !parent_id.is_empty()
+    {
+        metadata["parent_tool_call_id"] = json!(parent_id);
+    }
+    if kind == AgentKind::Pi
+        && let Some(duration_ms) = payload.get("pi_duration_ms").and_then(Value::as_u64)
+    {
+        metadata["pi_duration_ms"] = json!(duration_ms);
+    }
     if tool_call.tool_call_id.is_none()
         && let Some(metadata) = metadata.as_object_mut()
     {
@@ -768,11 +779,11 @@ fn common_tool_event_with_fallback(
     }
 }
 
-/// Claude and Codex qualify MCP tool identities as `mcp__<server>__<tool>`.
+/// Claude, Codex, and Pi qualify MCP tool identities as `mcp__<server>__<tool>`.
 /// This identifies the requested operation, not successful execution or delivery
 /// to a server. Never infer an endpoint or protocol session from the server alias.
 fn apply_mcp_tool_metadata(metadata: &mut Value, kind: AgentKind, tool_name: &str) {
-    if !matches!(kind, AgentKind::ClaudeCode | AgentKind::Codex) {
+    if kind == AgentKind::Gateway {
         return;
     }
     let Some((server, tool)) = tool_name
@@ -832,10 +843,9 @@ fn event_detail_result(payload: &Value, normalized_event: &str) -> Option<Value>
 /// Classify a raw hook event into one or more normalized events.
 ///
 /// Most hook events produce a single normalized event from `classify_primary`.
-/// The exception is a turn-end hook -- `Stop` for Claude Code and Codex,
-/// `turn_end` for pi -- which emits both the primary event and a `TurnEnded` so
-/// the session manager can close the turn and snapshot ATIF without closing the
-/// agent scope.
+/// Pi's `turn_end` also emits a `TurnEnded` so the session manager can close the
+/// turn and snapshot ATIF without closing the agent scope. Claude Code and Codex
+/// `Stop` hooks emit only `TurnEnded`: a closing hook must not start another turn.
 ///
 /// If the primary event is already terminal, the snapshot is skipped to avoid
 /// double-writing and accidentally recreating an empty session.
@@ -879,13 +889,23 @@ fn classify(
     {
         return vec![NormalizedEvent::HookMark(event)];
     }
-    let primary = classify_primary(payload, headers, extractor, rules, &fallback_session_id);
-    if rules
+    let is_turn_end = rules
         .turn_end
         .iter()
-        .any(|name| normalize_name(name) == normalized)
-        && !primary.is_terminal()
-    {
+        .any(|name| normalize_name(name) == normalized);
+    if is_turn_end && normalized == "stop" {
+        return vec![NormalizedEvent::TurnEnded(
+            common_session_event_with_fallback(
+                payload,
+                headers,
+                rules.kind,
+                extractor,
+                &fallback_session_id,
+            ),
+        )];
+    }
+    let primary = classify_primary(payload, headers, extractor, rules, &fallback_session_id);
+    if is_turn_end && !primary.is_terminal() {
         return vec![
             primary,
             NormalizedEvent::TurnEnded(common_session_event_with_fallback(

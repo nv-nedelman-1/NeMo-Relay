@@ -1948,7 +1948,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## @hono/node-server - 2.1.6
+## @hono/node-server - 2.1.8
 **Repository URL**: https://github.com/honojs/node-server
 **License Type(s)**: MIT
 ### License: https://spdx.org/licenses/MIT.html
@@ -7807,7 +7807,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## cross-spawn - 7.0.6
+## cross-spawn - 7.1.2
 **Repository URL**: https://github.com/moxystudio/node-cross-spawn
 **License Type(s)**: MIT
 ### License: https://spdx.org/licenses/MIT.html
@@ -10268,7 +10268,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-## glob - 14.0.3
+## glob - 14.0.7
 **Repository URL**: https://github.com/isaacs/node-glob
 **License Type(s)**: BlueOak-1.0.0
 ### License: https://spdx.org/licenses/BlueOak-1.0.0.html
@@ -10918,7 +10918,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-## hono - 4.13.16
+## hono - 4.13.18
 **Repository URL**: https://github.com/honojs/hono
 **License Type(s)**: MIT
 ### License: https://spdx.org/licenses/MIT.html

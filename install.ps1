@@ -24,6 +24,7 @@ Usage:
 Environment:
   NEMO_RELAY_VERSION   Release to install, for example 0.5.0 or v0.5.0.
                        Defaults to the latest stable release.
+  GH_TOKEN            Optional GitHub token for the latest-release lookup.
 
 Options:
   -InstallDir DIR      Destination directory (default: %LOCALAPPDATA%\nemo-relay\bin).
@@ -55,6 +56,31 @@ function Get-ReleaseVersion {
             $release = Invoke-RestMethod -Uri "$GitHubApiUrl/releases/latest" -Headers $headers -TimeoutSec 300
         }
         catch {
+            $response = $_.Exception.Response
+            if ($null -ne $response) {
+                $status = [int]$response.StatusCode
+                # PowerShell 5.1 uses WebHeaderCollection; PowerShell 7 uses HttpResponseHeaders.
+                $remaining = $null
+                $retryAfter = $null
+                if ($response.Headers -is [System.Net.WebHeaderCollection]) {
+                    $remaining = $response.Headers['X-RateLimit-Remaining']
+                    $retryAfter = $response.Headers['Retry-After']
+                }
+                else {
+                    if ($response.Headers.Contains('X-RateLimit-Remaining')) {
+                        $remaining = @($response.Headers.GetValues('X-RateLimit-Remaining'))[0]
+                    }
+                    if ($response.Headers.Contains('Retry-After')) {
+                        $retryAfter = @($response.Headers.GetValues('Retry-After'))[0]
+                    }
+                }
+                if ($status -eq 429 -or ($status -eq 403 -and (
+                    $remaining -eq '0' -or $null -ne $retryAfter -or
+                    $_.ErrorDetails.Message -match 'rate limit'
+                ))) {
+                    Fail 'GitHub API rate limit reached; set NEMO_RELAY_VERSION to a release tag to skip the lookup, or set GH_TOKEN for authenticated requests'
+                }
+            }
             Fail 'could not resolve the latest stable release'
         }
         $version = $release.tag_name
@@ -93,6 +119,20 @@ function Download-File([string]$Uri, [string]$Path) {
     }
     catch {
         Fail "could not download $Uri"
+    }
+}
+
+function Remove-StaleRelayBackups([string]$Directory) {
+    # Replace can leave the old image locked until its process exits. Retry on
+    # every install, including backups left by older versions of this script.
+    foreach ($backup in @(Get-ChildItem -LiteralPath $Directory -Force -File |
+        Where-Object { $_.Name -match '^\.nemo-relay\.backup\.[0-9a-f]{32}$' })) {
+        try {
+            Remove-Item -LiteralPath $backup.FullName -Force -ErrorAction Stop
+        }
+        catch {
+            Write-Warning "Could not remove Relay backup '$($backup.FullName)'; close processes using it and rerun install.ps1 or uninstall.ps1. $($_.Exception.Message)"
+        }
     }
 }
 
@@ -194,7 +234,8 @@ try {
         }
     }
     finally {
-        Remove-Item -LiteralPath $downloadFile, $checksumFile, $backupFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $downloadFile, $checksumFile -Force -ErrorAction SilentlyContinue
+        Remove-StaleRelayBackups $InstallDir
     }
 
     Add-InstallDirectoryToPath $InstallDir

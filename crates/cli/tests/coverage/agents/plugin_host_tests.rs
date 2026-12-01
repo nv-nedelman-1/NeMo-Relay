@@ -72,6 +72,10 @@ impl CodexHooksClient for FakeCodexHooksClient {
                 for key in keys {
                     state.remove(key);
                 }
+                // Codex persists an explicit state table after clearing its last entry.
+                if state.is_empty() {
+                    state.set_implicit(false);
+                }
             }
             fs::write(path, config.to_string())
                 .map_err(|error| format!("failed to write {}: {error}", path.display()))?;
@@ -2705,13 +2709,12 @@ supports_websockets = false
 }
 
 #[test]
-fn plugin_host_doctor_reports_lazy_claude_status() {
+fn plugin_host_doctor_reports_missing_claude_provider_routing() {
     let dir = tempdir().unwrap();
     let _home = HomeScope::enter(dir.path());
 
     let report = doctor_plugin_json(CodingAgent::ClaudeCode, DEFAULT_URL, dir.path()).unwrap();
     assert_eq!(report["ok"], json!(false));
-    assert_eq!(report["sidecar_health"], json!("not_running_mcp_start"));
     assert_eq!(report["checks"]["claude_provider_routing"], json!(false));
 }
 
@@ -2940,6 +2943,80 @@ fn codex_uninstall_clears_persisted_relay_trust_when_discovery_is_empty() {
         configured_hook_trust_keys(&config_path).unwrap(),
         BTreeSet::from([unrelated_key.to_string()])
     );
+}
+
+#[test]
+fn codex_uninstall_restores_hook_tables_after_clearing_last_trust_entry() {
+    for original in [
+        "model = \"gpt-test\"\ncheck_for_update_on_startup = false\n",
+        "model = \"gpt-test\"\n\n[hooks]\n",
+        "model = \"gpt-test\"\n\n[hooks.state]\n",
+        "model = \"gpt-test\"\n\n[hooks]\ncustom_setting = true\n",
+        "model = \"gpt-test\"\n\n[hooks.state.\"other-plugin\"]\nenabled = true\n",
+    ] {
+        let dir = tempdir().unwrap();
+        let _home = HomeScope::enter(dir.path());
+        let config_path = dir.path().join(".codex/config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, original).unwrap();
+        install_codex_config(&config_path, DEFAULT_URL).unwrap();
+        let key = persisted_relay_hook_key("session_start", 0);
+        let installed = fs::read_to_string(&config_path).unwrap();
+        fs::write(
+            &config_path,
+            format!("{installed}\n[hooks.state.{key:?}]\ntrusted_hash = \"sha256:test\"\nenabled = true\n"),
+        )
+        .unwrap();
+        let mut client = FakeCodexHooksClient {
+            hook_lists: VecDeque::from([Ok(Vec::new())]),
+            clear_config_path: Some(config_path.clone()),
+            ..FakeCodexHooksClient::default()
+        };
+
+        uninstall_codex_with_client(DEFAULT_URL, Some(&mut client)).unwrap();
+
+        assert_eq!(client.cleared, vec![vec![key]]);
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+    }
+}
+
+#[test]
+fn codex_uninstall_removes_empty_hook_tables_without_backup() {
+    for remaining_hooks in ["", "custom_setting = true\n"] {
+        let dir = tempdir().unwrap();
+        let _home = HomeScope::enter(dir.path());
+        let config_path = dir.path().join(".codex/config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let key = persisted_relay_hook_key("session_start", 0);
+        fs::write(
+            &config_path,
+            format!(
+                "model = \"gpt-test\"\n\n[hooks]\n{remaining_hooks}\n[hooks.state.{key:?}]\ntrusted_hash = \"sha256:test\"\nenabled = true\n"
+            ),
+        )
+        .unwrap();
+        let mut client = FakeCodexHooksClient {
+            hook_lists: VecDeque::from([Ok(Vec::new())]),
+            clear_config_path: Some(config_path.clone()),
+            ..FakeCodexHooksClient::default()
+        };
+
+        uninstall_codex_with_client(DEFAULT_URL, Some(&mut client)).unwrap();
+
+        let updated = fs::read_to_string(&config_path).unwrap();
+        let updated = updated.parse::<DocumentMut>().unwrap();
+        assert!(
+            updated
+                .get("hooks")
+                .and_then(|hooks| hooks.get("state"))
+                .is_none()
+        );
+        if remaining_hooks.is_empty() {
+            assert!(updated.get("hooks").is_none());
+        } else {
+            assert_eq!(updated["hooks"]["custom_setting"].as_bool(), Some(true));
+        }
+    }
 }
 
 #[test]
@@ -5071,13 +5148,8 @@ fn plugin_host_entrypoints_report_json() {
     .unwrap();
 
     let report = doctor_plugin_json(CodingAgent::ClaudeCode, DEFAULT_URL, &plugin_root).unwrap();
-    assert_eq!(report["sidecar_health"], json!("not_running_mcp_start"));
     assert_eq!(report["checks"]["claude_provider_routing"], json!(true));
     let codex_report = doctor_plugin_json(CodingAgent::Codex, DEFAULT_URL, &plugin_root).unwrap();
-    assert_eq!(
-        codex_report["sidecar_health"],
-        json!("not_running_mcp_start")
-    );
     assert_eq!(codex_report["checks"]["codex_provider_alias"], json!(false));
     assert_eq!(codex_report["checks"]["codex_hooks"], json!(false));
     assert!(

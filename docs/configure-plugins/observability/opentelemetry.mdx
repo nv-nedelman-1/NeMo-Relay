@@ -590,6 +590,8 @@ attribute_mappings = [
   active aliases take precedence over promoted metadata, even without a source value.
 - Aliases can use any namespace, including `tool.*` and `llm.*`.
   [Metadata promotion](#event-metadata-promotion) retains its namespace restrictions.
+- Aliases must be nonblank and unique, without surrounding whitespace or control
+  characters.
 - Mappings do not change payload-retention settings or enable GenAI marks.
 
 ## Root Resource Metadata Promotion
@@ -787,6 +789,10 @@ own error message is not included, because it can contain payload data. The
 export still counts as successful, so `force_flush()` and `shutdown()` can
 succeed.
 
+In Node.js, `runtimeDiagnostics()` and the plugin activation report cap each
+diagnostic count at `Number.MAX_SAFE_INTEGER` (2^53 − 1). The counts remain
+safe integers and serialize with `JSON.stringify()`.
+
 <Warning>
 **Known limitation: OTLP/gRPC partial success is not reported.** Over gRPC,
 NeMo Relay treats a partial success response as successful and adds no runtime
@@ -938,6 +944,15 @@ no requests.
 `full` and `openinference` support mark controls; `gen_ai` omits marks.
 All three projections support [attribute mappings](#attribute-mappings).
 `semantic_selector` and `capture_content` are unsupported.
+
+For typed normalized LLM instructions, history content, and response output,
+`openinference` uses the shared content view to join eligible text and refusals
+with newlines. It trims the resulting display text and omits empty content
+attributes, while preserving whitespace and empty parts inside a nonempty
+message. Normalized text containing JSON stays literal. Reasoning, media, tool
+payloads, and nested metadata are excluded from this text extraction, including
+native blocks identified as those kinds. Tool messages and tool-call attributes
+retain their separate projections.
 
 On a successful tool end span with a present, non-null annotation, the `full`
 and `openinference` projections emit the opaque value as one JSON string
@@ -1211,7 +1226,7 @@ sanitized LLM request history on every start span.
 ### GenAI Projection Attribute Support
 
 This inventory follows the 72-attribute
-[OpenTelemetry GenAI registry snapshot](https://github.com/open-telemetry/semantic-conventions-genai/blob/5ca9052bc796ef1e497200b1d558fd87a201f335/docs/registry/attributes/gen-ai.md)
+[OpenTelemetry GenAI registry snapshot](https://raw.githubusercontent.com/open-telemetry/semantic-conventions-genai/5ca9052bc796ef1e497200b1d558fd87a201f335/docs/registry/attributes/gen-ai.md)
 used for the current Relay audit. Every listed upstream attribute is marked
 Development. This newer inventory includes attributes added or renamed after
 Relay's v1.42-era compatibility baseline.
@@ -1248,7 +1263,7 @@ Explicit [attribute mappings](#attribute-mappings) can add such attributes.
 | `gen_ai.memory.records` | Not supported | Memory records stored or retrieved by a memory operation. Relay has no memory lifecycle, normalized record shape, or sensitive-content opt-in contract. |
 | `gen_ai.memory.store.id` | Not supported | Unique identifier of a memory store. Relay has no standard memory scope or operation contract. |
 | `gen_ai.operation.name` | Supported | Name of the GenAI operation. Relay projects `invoke_agent`, `chat`, `generate_content`, `text_completion`, `execute_tool`, `embeddings`, or `retrieval` on the corresponding scopes and marked CLI turn roots. |
-| `gen_ai.output.messages` | Partial | Model output messages, with one message per returned choice or candidate. Relay currently normalizes and projects only one assistant candidate, so additional parallel generations are not retained. |
+| `gen_ai.output.messages` | Partial | Model output messages, with one message per returned choice or candidate. Relay emits Anthropic `thinking` blocks and OpenAI Responses `reasoning` items as `reasoning` parts in provider order. Responses reasoning prefers nonempty full `content` and falls back to `summary`. OpenAI-compatible Chat Completions `reasoning_content` or `reasoning` is emitted before text because Chat Completions returns reasoning as a separate field and does not indicate where it occurred relative to the text. Relay currently normalizes and projects only one assistant candidate, so additional parallel generations are not retained. |
 | `gen_ai.output.type` | Supported | Output modality requested by the client. Exact canonical metadata wins; Relay otherwise derives `json`, `text`, or `speech` from supported OpenAI request shapes and omits ambiguous, multiple, or unsupported modalities. |
 | `gen_ai.prompt.name` | Not supported | Name that uniquely identifies a prompt template. Relay has no authoritative cross-provider prompt identity source. |
 | `gen_ai.prompt.variable.<name>` | Not supported | Runtime value supplied for a named prompt-template variable. Relay has no normalized variable map or explicit sensitive-content policy for these dynamic attributes. |
@@ -1295,7 +1310,7 @@ Explicit [attribute mappings](#attribute-mappings) can add such attributes.
 | `gen_ai.usage.image.input_tokens` | Not supported | Image input-token count. Relay's normalized usage contract has no image modality breakdown. |
 | `gen_ai.usage.image.output_tokens` | Not supported | Image output-token count. Relay's normalized usage contract has no image modality breakdown. |
 | `gen_ai.usage.input_tokens` | Supported | Total GenAI input-token count. Relay uses normalized usage and includes separately reported provider cache reads and writes when required to form the total. |
-| `gen_ai.usage.output_tokens` | Supported | Total GenAI output-token count. Relay projects normalized completion usage. |
+| `gen_ai.usage.output_tokens` | Supported | Total GenAI output-token count. Relay projects normalized completion usage and, for Gemini, adds separately reported thought tokens. |
 | `gen_ai.usage.reasoning.output_tokens` | Supported | Output tokens used for reasoning or extended thinking. Relay uses exact canonical metadata, OpenAI Responses reasoning details, or Gemini thought-token usage. |
 | `gen_ai.usage.text.cache_read.input_tokens` | Not supported | Text input tokens served from a provider cache. Relay's normalized usage contract has no text and cache modality breakdown. |
 | `gen_ai.usage.text.input_tokens` | Not supported | Text input-token count. Relay's normalized usage contract has no text modality breakdown. |
@@ -1312,9 +1327,20 @@ nonstandard uncached field: consumers can use the total
 cache-write counts. An omitted cache or uncached count means unavailable, not
 zero.
 
+After delivery completes, fully captured non-streaming daemon responses with a
+successful HTTP status are recorded as errors if their bodies are not valid JSON.
+The status description omits response data, and the daemon forwards the original
+HTTP status and bytes unchanged.
+
 The gateway checks streams with the built-in streaming codec for the OpenAI
 Responses API. Relay treats `response.completed`,
 `response.failed`, and `response.incomplete` as final response events.
+
+When the first final event is `response.failed`, or a standalone `error` event
+arrives before a final response, Relay forwards it and reports a stream error
+on the next read. Relay marks the LLM span as an error and includes the provider's
+error code and message in the status description when supplied. The gateway also
+sends its standard `error` event to the client.
 
 If the stream ends before a final response event, Relay returns a stream error
 and marks the span as an error. Relay logs `llm_stream_incomplete` with the reason
@@ -1325,6 +1351,16 @@ other calls.
 After Relay gets the first final response, it keeps that snapshot. Later
 snapshots cannot replace it. Missing usage alone does not mean the stream
 ended early. Custom collectors keep their own completion rules.
+
+For Chat Completions streams, the gateway forwards chunks with a top-level
+`error` object, then reports a stream error on the next read. The LLM span
+records an error with the provider's code or type and message when supplied.
+The gateway also sends its standard error event instead of `[DONE]`.
+
+For fully captured daemon worker streams, validation failures appear in the span's
+status description when response delivery completes. Invalid aggregates are omitted.
+Malformed SSE and collection failures use generic descriptions that omit response
+payloads. Response bytes continue to be forwarded unchanged.
 
 For managed streaming LLM calls, the end span also includes
 `gen_ai.response.time_to_first_chunk` in seconds. Relay measures from the
@@ -1442,11 +1478,14 @@ For managed LLM, tool, and stream failures, NeMo Relay maps structured
 | Upstream invalid request | `invalid_request` |
 | Other upstream failure | `upstream_error` |
 | `Internal` | `internal_error` |
-| Binding callback exception | `internal_error` |
+| Application or binding callback exception (`CallbackException`) | `application_error` |
 
-External application and callback exceptions that do not have a more specific
-`FlowError` classification emit `internal_error`. Python and JavaScript callback
-boundaries also preserve the exception class separately, and both the `full`
+Application callback failures emit `application_error`, with the plain error
+message in `otel.status_description`. Relay does not add an `internal error:`
+prefix, an exception class, or a binding callback prefix to that message. Python
+and JavaScript preserve the original exception returned to the caller, including
+its type and message. Callback boundaries also preserve the exception class
+separately in `exception.type`, and both the `full`
 and `gen_ai` projections emit an `exception` span event with `exception.type`.
 NeMo Relay does not inspect error messages to recover exception class names.
 When an errored parent span has no useful classification of its own, it
@@ -1455,200 +1494,28 @@ structured `FlowError` is available, such as a cancellation or dropped
 execution, the projection emits `_OTHER`. Caller-provided `error.type` and
 `exception.type` metadata take precedence over values derived from `FlowError`.
 
-`FlowError` is an exhaustive Rust enum. Rust callers upgrading to this release
-must handle the new `CallbackException` variant in exhaustive matches. It maps
-to the same internal status as `Internal`, while retaining `exception_type` for
-observability projection.
+Rust callbacks can return `FlowError::application("ticket lookup failed", "TicketError")`
+to record the same message and exception type as a Python or JavaScript callback.
+This constructor creates `CallbackException` without a source; callers that need
+to retain a source error can construct that variant directly. Reserve `Internal`
+for Relay runtime faults. Existing `Internal` errors retain their `internal_error`
+classification and `internal error:` prefix.
+
+Python's `scope.scope()` and Node.js's `withScope()` record scope status and use
+the plain application message on failure. Rust's `push_scope` and `pop_scope`
+record lifecycle events without deriving status from application control flow.
+To record Rust scope status, pass `otel.status_code` and, on failure,
+`otel.status_description` in the end-event metadata supplied to `pop_scope`.
+
+`FlowError` is an exhaustive Rust enum; exhaustive matches must handle
+`CallbackException`. The C FFI continues to map this variant to its existing
+internal status code, while exported traces use `application_error`.
 
 ## Direct Subscribers
 
-<Tabs>
-<Tab title="Python" language="python">
-```python
-from nemo_relay import OpenTelemetryConfig
-
-config = OpenTelemetryConfig(
-    "gen_ai",
-    "http://localhost:4318/v1/traces",
-)
-config.service_name = "agent-service"
-config.header_env = {"authorization": "OTEL_AUTHORIZATION"}
-subscriber = OpenTelemetrySubscriber(config)
-```
-</Tab>
-<Tab title="Node.js" language="javascript">
-```javascript
-const { OpenTelemetrySubscriber } = require("nemo-relay-node");
-
-const subscriber = new OpenTelemetrySubscriber({
-  type: "gen_ai",
-  endpoint: "http://localhost:4318/v1/traces",
-  serviceName: "agent-service",
-  headerEnv: { authorization: "OTEL_AUTHORIZATION" },
-});
-```
-</Tab>
-<Tab title="Rust" language="rust">
-```rust
-use nemo_relay_observability::OpenTelemetryType;
-use nemo_relay_observability::otel::{OpenTelemetryConfig};
-
-let config = OpenTelemetryConfig::new(
-    OpenTelemetryType::GenAi,
-    "http://localhost:4318/v1/traces",
-)
-.with_service_name("agent-service")
-.with_header_env("authorization", "OTEL_AUTHORIZATION");
-let subscriber = nemo_relay::exporter::opentelemetry(config)?;
-```
-</Tab>
-</Tabs>
-
-Direct trace, log, and metric configs accept `allow_insecure` (`allowInsecure`
-in Node.js, `with_allow_insecure` in Rust), which allows plain HTTP to any host.
-It is not recommended. Refer to [Insecure HTTP Hosts](/configure-plugins/observability/configuration#insecure-http-hosts).
-
-Set each referenced environment variable before constructing the subscriber.
-Direct trace, log, and metric configs resolve `header_env` when the subscriber
-is constructed and retain that value for the subscriber's activation. Changing
-the process environment affects only a subsequently constructed subscriber.
-Static `headers` remain unchanged. A header name cannot appear in both maps,
-including names that differ only by ASCII case, and names within `header_env`
-must also be unique ignoring ASCII case.
-
-Each `header_env` reference must be nonblank, have no surrounding whitespace,
-and contain neither `=` nor NUL. Its environment value must be set, nonblank,
-contain no leading or trailing whitespace, be valid Unicode, and be a valid HTTP
-header value. Validation errors name the header and environment variable but do
-not include the resolved value.
-Relay supplies resolved values only as outbound OTLP request headers; it does
-not copy them into Event data, OpenTelemetry payloads, resource attributes, or
-runtime diagnostics.
-
-The log and metric equivalents are `OpenTelemetryLogConfig` with
-`OpenTelemetryLogSubscriber`, and `OpenTelemetryMetricConfig` with
-`OpenTelemetryMetricSubscriber`. Each config takes one required endpoint and
-exposes the signal settings documented above. Bare OTLP/HTTP authorities gain
-the corresponding standard signal path. Rust, Python, Node.js, and Go expose
-the same three independently managed subscriber kinds. Go and the C FFI remain
-experimental and source-first.
-
-Direct construction creates one independently managed exporter. Register the
-subscriber before instrumented work. During graceful teardown, deregister it,
-call the binding's force-flush method (`force_flush()` or `forceFlush()`), and
-then call `shutdown()`. Force flush first crosses Relay's subscriber barrier
-and then flushes the provider. Log shutdown drains the batch queue. Metric
-shutdown performs the reader's final collection; it does not add a second
-metric flush. For direct trace and log subscribers, a successful force flush
-updates `runtime_diagnostics()` with any batch queue drops observed so far; the
-diagnostic count remains cumulative through later flushes and shutdown.
+For direct API examples and lifecycle contracts, refer to
+[Direct Subscribers](/reference/api/observability#direct-subscribers).
 
 ### Log and Metric Subscriber Lifecycle
 
-The following examples create and register direct log and metric subscribers,
-inspect runtime diagnostics, and perform graceful teardown.
-
-<Tabs>
-<Tab title="Python" language="python">
-```python
-from nemo_relay import (
-    OpenTelemetryLogConfig,
-    OpenTelemetryLogSubscriber,
-    OpenTelemetryMetricConfig,
-    OpenTelemetryMetricSubscriber,
-)
-
-logs = OpenTelemetryLogSubscriber(
-    OpenTelemetryLogConfig("http://localhost:4318/v1/logs")
-)
-metrics = OpenTelemetryMetricSubscriber(
-    OpenTelemetryMetricConfig("http://localhost:4318/v1/metrics")
-)
-logs.register("otlp-logs")
-metrics.register("otlp-metrics")
-try:
-    # Run instrumented work here.
-    for diagnostic in logs.runtime_diagnostics().entries:
-        print(diagnostic.code, diagnostic.message)
-finally:
-    logs.deregister("otlp-logs")
-    logs.force_flush()
-    logs.shutdown()
-    metrics.deregister("otlp-metrics")
-    metrics.force_flush()
-    metrics.shutdown()
-```
-</Tab>
-<Tab title="Node.js" language="javascript">
-```javascript
-const {
-  OpenTelemetryLogSubscriber,
-  OpenTelemetryMetricSubscriber,
-} = require("nemo-relay-node");
-
-const logs = new OpenTelemetryLogSubscriber({
-  endpoint: "http://localhost:4318/v1/logs",
-});
-const metrics = new OpenTelemetryMetricSubscriber({
-  endpoint: "http://localhost:4318/v1/metrics",
-});
-logs.register("otlp-logs");
-metrics.register("otlp-metrics");
-try {
-  // Run instrumented work here.
-  for (const diagnostic of logs.runtimeDiagnostics()) {
-    console.error(diagnostic.code, diagnostic.message);
-  }
-} finally {
-  logs.deregister("otlp-logs");
-  logs.forceFlush();
-  logs.shutdown();
-  metrics.deregister("otlp-metrics");
-  metrics.forceFlush();
-  metrics.shutdown();
-}
-```
-</Tab>
-<Tab title="Rust" language="rust">
-```rust
-use nemo_relay_observability::{
-    otel_logs::OpenTelemetryLogConfig,
-    otel_metrics::OpenTelemetryMetricConfig,
-};
-
-let logs = nemo_relay::exporter::opentelemetry_logs(OpenTelemetryLogConfig::new(
-    "http://localhost:4318/v1/logs",
-))?;
-let metrics = nemo_relay::exporter::opentelemetry_metrics(OpenTelemetryMetricConfig::new(
-    "http://localhost:4318/v1/metrics",
-))?;
-logs.register("otlp-logs")?;
-metrics.register("otlp-metrics")?;
-
-// Run instrumented work here.
-for diagnostic in logs.runtime_diagnostics().entries() {
-    eprintln!("{}: {}", diagnostic.code, diagnostic.message);
-}
-
-logs.deregister("otlp-logs")?;
-logs.force_flush()?;
-logs.shutdown()?;
-metrics.deregister("otlp-metrics")?;
-metrics.force_flush()?;
-metrics.shutdown()?;
-```
-</Tab>
-</Tabs>
-
-Direct trace, log, and metric subscribers expose a bounded runtime
-diagnostics snapshot: `runtime_diagnostics()` in Rust and Python,
-`runtimeDiagnostics()` in Node.js, and `RuntimeDiagnostics()` in Go. It reports
-a stable code, count, and recorded messages per runtime condition. C FFI
-callers use `nemo_relay_otel_subscriber_runtime_diagnostics_json`,
-`nemo_relay_otel_log_subscriber_runtime_diagnostics_json`, or
-`nemo_relay_otel_metric_subscriber_runtime_diagnostics_json`. Each writes a
-caller-owned bounded JSON array of diagnostic entries that the caller must
-release with `nemo_relay_string_free`. Use diagnostics to monitor rejected
-metric marks, capacity limits, and delivery failures without configuring the
-observability plugin. The plugin continues to include the same conditions in
-its runtime report.
+Refer to [Log and Metric Subscriber Lifecycle](/reference/api/observability#log-and-metric-subscriber-lifecycle).

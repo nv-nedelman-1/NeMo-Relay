@@ -10,6 +10,9 @@
 /// Execution support for native component adapters.
 #[doc(hidden)]
 pub mod abi_executor;
+/// Application data passed to execution intercepts for one LLM call.
+pub use nemo_relay_types::api::llm::ApplicationExecutionContext as LlmApplicationExecutionContext;
+
 /// Independently versioned checked interface declarations.
 pub use nemo_relay_plugin_abi as abi;
 /// Lossless SDK JSON conversions.
@@ -30,8 +33,8 @@ pub use runtime_report::{RuntimeDiagnostic, RuntimeDiagnostics};
 /// Shared built-in component contracts.
 pub mod component;
 pub use checked::{
-    ConditionalMiddlewareGuardrailHandle, EmitMarkOptions, LlmExecutionContext, LlmJsonAsyncStream,
-    LlmNext, LlmRequestContext, LlmResponseContext, LlmSanitizeRequestContext,
+    ConditionalMiddlewareGuardrailHandle, EmitMarkOptions, LlmExecutionContext, LlmInputStream,
+    LlmJsonAsyncStream, LlmNext, LlmRequestContext, LlmResponseContext, LlmSanitizeRequestContext,
     LlmSanitizeResponseContext, LlmStreamNext, NativePlugin, Plugin, PluginContext, PluginRuntime,
     PluginTaskSpawner, ScopeGuard, ScopeHandle, ScopeOptions, ScopeStack, ScopeStackBinding,
     ThreadScopeStackGuard, ToolExecutionContext, ToolNext,
@@ -50,9 +53,11 @@ pub use nemo_relay_types::api::registry::{
 pub use nemo_relay_types::api::scope::{HandleAttributes, ScopeAttributes, ScopeType};
 pub use nemo_relay_types::api::scope::{ScopeStackEntry, ScopeStackSnapshot};
 pub use nemo_relay_types::api::tool::{
-    TOOL_EXECUTION_INTERCEPT_OUTCOME_SCHEMA, TOOL_EXECUTION_RESULT_SCHEMA, ToolAttributes,
-    ToolExecutionInterceptOutcome, ToolExecutionResult,
+    ApplicationExecutionContext, TOOL_EXECUTION_INTERCEPT_OUTCOME_SCHEMA,
+    TOOL_EXECUTION_RESULT_SCHEMA, ToolAttributes, ToolExecutionInterceptOutcome,
+    ToolExecutionResult,
 };
+pub use nemo_relay_types::codec::content::{ContentSelection, ContentSnapshot, ContentSource};
 pub use nemo_relay_types::codec::identity::{BuiltinLlmCodec, LlmCodecIdentity};
 pub use nemo_relay_types::codec::optimization::{
     LlmOptimizationContribution, LlmOptimizationEvidenceQuality, LlmOptimizationKind,
@@ -61,7 +66,7 @@ pub use nemo_relay_types::codec::optimization::{
     LlmOptimizationTokens,
 };
 pub use nemo_relay_types::codec::request::AnnotatedLlmRequest;
-pub use nemo_relay_types::codec::response::AnnotatedLlmResponse;
+pub use nemo_relay_types::codec::response::{AnnotatedLlmResponse, CostEstimate, Usage};
 pub use nemo_relay_types::plugin::http_error_message;
 pub use nemo_relay_types::plugin::{ConfigDiagnostic, DiagnosticLevel, PluginError, PluginFuture};
 pub use serde_json::Map;

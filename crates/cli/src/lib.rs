@@ -20,6 +20,7 @@ mod installation;
 mod mcp;
 mod mcp_environment;
 mod oidc;
+mod openshell_receipts;
 mod operational;
 mod runtime_diagnostics;
 
@@ -31,6 +32,7 @@ mod process;
 mod provider_auth;
 mod server;
 mod sessions;
+mod shell_advice;
 mod upstream_auth;
 
 #[cfg(test)]

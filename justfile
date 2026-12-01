@@ -1183,6 +1183,29 @@ test-instrumentation-examples:
     node --test --test-force-exit --test-timeout=30000 crates/node/tests/documentation_examples_tests.mjs
     cargo test --locked -p nemo-relay --features __skip-implicit-config --test documentation_examples instrument_applications
 
+# Build current bindings and test the examples displayed in plugin API documentation.
+test-plugin-api-examples:
+    #!/usr/bin/env bash
+    {{ bash_helpers }}
+    cd "$NEMO_RELAY_REPO_ROOT"
+    uv sync --frozen --inexact --no-default-groups --group dev --group test --no-install-project
+    python_executable="$(project_python_executable)"
+    activate_project_venv
+    test_config_root="$(mktemp -d)"
+    trap 'rm -rf "$test_config_root"' EXIT
+    export XDG_CONFIG_HOME="$test_config_root/xdg"
+    export NEMO_RELAY_TEST_SYSTEM_CONFIG_DIR="$test_config_root/system"
+    export NEMO_RELAY_TEST_SKIP_IMPLICIT_CONFIG=1
+    mkdir -p "$XDG_CONFIG_HOME" "$NEMO_RELAY_TEST_SYSTEM_CONFIG_DIR"
+    use_project_python_source "$python_executable"
+    "$python_executable" -m maturin develop --locked --skip-install --features __skip-implicit-config
+    npm run build-debug --workspace=nemo-relay-node -- --features __skip-implicit-config
+    "$python_executable" -m pytest python/tests/test_plugin_api_examples.py -q
+    node --test --test-timeout=60000 crates/node/tests/plugin_api_examples_tests.mjs
+    cargo test --locked -p nemo-relay -p nemo-relay-types --features nemo-relay/__skip-implicit-config --test documentation_examples
+    cargo test --locked -p nemo-relay-adaptive --features __skip-implicit-config --test documentation_examples
+    cargo test --locked -p nemo-relay-model-pricing --test documentation_examples
+
 # regenerate the ignored Fern API reference pages
 docs-api-reference:
     #!/usr/bin/env bash
@@ -1935,12 +1958,13 @@ test-openclaw:
     #!/usr/bin/env bash
     {{ bash_helpers }}
     cd "$NEMO_RELAY_REPO_ROOT"
+    export NEMO_RELAY_TEST_SKIP_IMPLICIT_CONFIG=1
     if is_true "{{ ci }}"; then
         npm ci --ignore-scripts
-        npm run build-debug --workspace=nemo-relay-node
     else
         npm install --ignore-scripts
     fi
+    npm run build-debug --workspace=nemo-relay-node -- --features __skip-implicit-config
     npm run typecheck --workspace=nemo-relay-openclaw
     npm test --workspace=nemo-relay-openclaw
     npm run test:live --workspace=nemo-relay-openclaw
@@ -2215,27 +2239,26 @@ package-node:
                 build_args+=(--target "$node_target")
             fi
             ;;
-        napi-cross)
-            # Links against glibc 2.17.
-            if [[ "$node_target" != *-unknown-linux-gnu ]]; then
-                echo "Error: node_build_strategy=napi-cross needs a *-unknown-linux-gnu node_target, got '$node_target'" >&2
-                exit 1
-            fi
-            build_args+=(--use-napi-cross --target "$node_target")
-            ;;
         zig)
             # Zig is provided by the uv.lock `ziglang` entry.
-            if [[ "$node_target" != *-unknown-linux-musl ]]; then
-                echo "Error: node_build_strategy=zig needs a *-unknown-linux-musl node_target, got '$node_target'" >&2
-                exit 1
-            fi
+            case "$node_target" in
+                *-unknown-linux-gnu)
+                    # Pin the libc ABI used by both the C compiler and linker.
+                    node_target+=".{{ linux_glibc_version }}"
+                    ;;
+                *-unknown-linux-musl) ;;
+                *)
+                    echo "Error: node_build_strategy=zig needs a Linux GNU or musl node_target, got '$node_target'" >&2
+                    exit 1
+                    ;;
+            esac
             uv sync --inexact --no-install-project --no-install-package nemo-relay --no-default-groups --group dev
             activate_project_venv
             prepend_ziglang_to_path "$(project_python_executable)"
             build_args+=(--cross-compile --target "$node_target")
             ;;
         *)
-            echo "Error: unsupported node_build_strategy '$node_build_strategy' (native, napi-cross, zig)" >&2
+            echo "Error: unsupported node_build_strategy '$node_build_strategy' (native, zig)" >&2
             exit 1
             ;;
     esac
@@ -2265,6 +2288,9 @@ package-node:
         --version "$package_version"
         --output-dir "$package_dir"
     )
+    if [[ "{{ package_profile }}" == release ]]; then
+        package_args+=(--max-glibc-version "{{ linux_glibc_version }}")
+    fi
     if [[ "$node_platform" == "linux-amd64" ]] || is_true "{{ node_metapackage }}"; then
         package_args+=(--metapackage)
     fi

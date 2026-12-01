@@ -87,12 +87,14 @@ impl TransparentRun {
         };
         let invocation = resolve_agent_invocation(&command, &resolved.agents)?;
         let agent = invocation.agent;
+        let mut version_warning = None;
         if !dry_run {
             let probe = crate::process::version_probe_argv(
                 agent,
                 &invocation.argv[..=invocation.host_index],
             );
             let version = validate_agent_version(agent, &probe).await?;
+            version_warning = agent.unverified_version(&version);
             resolved.gateway.launched_agent = Some(LaunchedAgent {
                 kind: agent.event_kind(),
                 version: version.to_string(),
@@ -103,8 +105,11 @@ impl TransparentRun {
         let gateway_url = format!("http://{address}");
         resolved.gateway.bind = address;
 
-        let prepared =
+        let mut prepared =
             PreparedAgentLaunch::from_invocation(invocation, &gateway_url, &resolved, dry_run)?;
+        if let Some(warning) = version_warning {
+            prepared.non_tty_warnings.push(warning);
+        }
         Ok(Self {
             agent,
             prepared,
@@ -305,8 +310,15 @@ async fn supervise_prepared_run_with_target(
         status = child.wait() => {
             let restore = prepared.restore();
             let server_result = running_server.stop().await;
+            if let Err(error) = server_result {
+                log::warn!(
+                    target: "nemo_relay.agent",
+                    event = "agent_gateway_shutdown_failed",
+                    error_kind = error.log_kind();
+                    "Gateway shutdown failed after the agent exited: {error}"
+                );
+            }
             restore?;
-            server_result?;
             Ok(exit_code(status?))
         }
         gateway_result = running_server.wait() => {
@@ -629,7 +641,7 @@ impl PreparedAgentLaunch {
         for (name, value) in &self.env {
             command.env(name, value);
         }
-        crate::process::SupervisedChild::spawn(&mut command)
+        crate::process::SupervisedChild::spawn_with_cleanup(&mut command, &self.temp_dirs)
             .await
             .map_err(CliError::from)
     }

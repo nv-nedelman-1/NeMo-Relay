@@ -440,8 +440,8 @@ describe('LLM execute', () => {
       assert.ok(errorEnd, 'expected failed llm end event');
       assert.equal(errorEnd.metadata.caller, 'node-llm-error');
       assert.equal(errorEnd.metadata['otel.status_code'], 'ERROR');
-      assert.match(errorEnd.metadata['otel.status_description'], /JavaScript callback failed/);
-      assert.equal(errorEnd.metadata['error.type'], 'internal_error');
+      assert.equal(errorEnd.metadata['otel.status_description'], 'GetterError');
+      assert.equal(errorEnd.metadata['error.type'], 'application_error');
       assert.equal(errorEnd.metadata['exception.type'], 'GetterError');
     } finally {
       deregisterSubscriber('node_llm_status_metadata_sub');
@@ -510,12 +510,12 @@ describe('LLM codec callback failures', () => {
       () => {
         throw new Error('decode boom');
       },
-      /JS codec decode callback failed: decode boom/,
+      /^decode boom$/,
     ],
     [
       'returns an unsupported value',
       () => ({ messages: [], model: 1n }),
-      /JS codec decode callback failed: .*unsupported bigint value/,
+      /unsupported bigint value/,
     ],
     [
       'returns an invalid annotation',
@@ -630,7 +630,7 @@ describe('LLM codec callback failures', () => {
       );
       assert.deepEqual(result, { ok: true });
       await flushSubscribers();
-      assert.match(getLastCallbackError() ?? '', /JS response codec decode callback failed: response decode boom/);
+      assert.match(getLastCallbackError() ?? '', /^response decode boom$/);
       const end = events.find((event) => event.name === 'exec_response_codec_throw' && event.scope_category === 'end');
       assert.equal(end.category_profile.annotated_response, undefined);
     } finally {
@@ -1034,6 +1034,7 @@ describe('LLM guardrails', () => {
     const modulePath = path.join(nodeDir, 'dist', 'index.js');
     const script = `
       import { createRequire } from 'node:module';
+      import { setImmediate, setTimeout } from 'node:timers/promises';
       const require = createRequire(${JSON.stringify(path.join(nodeDir, 'package.json'))});
       const lib = require(${JSON.stringify(modulePath)});
       const codec = new lib.OpenAIChatCodec();
@@ -1053,7 +1054,7 @@ describe('LLM guardrails', () => {
           content: { model: 'test-model', messages: [] },
         },
         async function* () {
-          await new Promise((resolve) => setTimeout(resolve, 25));
+          await setTimeout(25);
         },
         null,
         () => ({ model: 'test-model', choices: [] }),
@@ -1069,27 +1070,27 @@ describe('LLM guardrails', () => {
       const weak = new WeakRef(stream);
       stream = null;
       let collected = false;
-      for (let index = 0; index < 100; index += 1) {
+      const collectionDeadline = performance.now() + 10_000;
+      while (!collected && performance.now() < collectionDeadline) {
+        // A WeakRef read keeps its referent alive until the end of the turn.
+        await setTimeout(10);
         global.gc();
-        await new Promise((resolve) => setImmediate(resolve));
-        if (weak.deref() === undefined) {
-          collected = true;
-          break;
-        }
-        await new Promise((resolve) => setImmediate(resolve));
+        await setImmediate();
+        collected = weak.deref() === undefined;
       }
       if (!collected) {
         throw new Error('unfinished custom-codec stream was not garbage collected');
       }
-      for (let index = 0; index < 100 && !ended; index += 1) {
-        global.gc();
-        await new Promise((resolve) => setImmediate(resolve));
+      // Native cleanup and subscriber delivery can outlive collection of the handle.
+      const cleanupDeadline = performance.now() + 10_000;
+      while (!ended && performance.now() < cleanupDeadline) {
+        await setTimeout(10);
       }
       if (!ended) {
         throw new Error('early-dropped custom-codec stream did not finish cleanup');
       }
       lib.deregisterSubscriber('early_drop_custom_codec_stream_events');
-      await new Promise((resolve) => setImmediate(resolve));
+      await setImmediate();
     `;
     execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '--eval', script], {
       stdio: 'inherit',
@@ -1222,7 +1223,7 @@ describe('LLM guardrails', () => {
           event.scope_category === 'start',
       );
       assert.equal(start.data, null);
-      assert.equal(getLastCallbackError(), 'internal error: unknown error');
+      assert.equal(getLastCallbackError(), 'GetterError');
 
       deregisterLlmSanitizeRequestGuardrail('node_llm_san_req_throw');
       const result = await llmCallExecute(
@@ -1850,6 +1851,29 @@ describe('LLM intercepts', () => {
   it('stream execution intercept', () => {
     registerLlmStreamExecutionIntercept('node_llm_stream_exec', 10, async (native, _context, next) => next(native));
     deregisterLlmStreamExecutionIntercept('node_llm_stream_exec');
+  });
+
+  it('stream execution intercept next() rejects a payload Relay cannot convert and skips downstream', async () => {
+    let providerCalls = 0;
+    registerLlmStreamExecutionIntercept('node_llm_stream_deep_next', 10, async (native, _context, next) => {
+      let deep = native;
+      for (let depth = 0; depth < 129; depth += 1) {
+        deep = [deep];
+      }
+      return next(deep);
+    });
+    try {
+      await assert.rejects(
+        llmStreamCallExecute('deep_next_stream', makeNative(), async function* () {
+          providerCalls += 1;
+          yield { delta: 'unreachable' };
+        }),
+        /exceeded maximum JSON nesting depth/,
+      );
+    } finally {
+      assert.equal(deregisterLlmStreamExecutionIntercept('node_llm_stream_deep_next'), true);
+    }
+    assert.equal(providerCalls, 0);
   });
 
   it('request intercept with break_chain', () => {
@@ -3124,7 +3148,7 @@ describe('LLM intercepts', () => {
       const end = events.find((event) => event.name === 'finalizer_error_stream_llm' && event.scope_category === 'end');
       assert.equal(end.data, null);
       assert.equal(end.metadata['otel.status_code'], 'ERROR');
-      assert.match(getLastCallbackError() ?? '', /JS finalizer callback failed: finalizer boom/);
+      assert.match(getLastCallbackError() ?? '', /^finalizer boom$/);
     } finally {
       clearLastCallbackError();
       deregisterSubscriber('node_finalizer_error');
@@ -3234,7 +3258,7 @@ describe('LLM intercepts', () => {
       );
       assert.equal(end.data, null);
       assert.equal(end.metadata['otel.status_code'], 'ERROR');
-      assert.match(getLastCallbackError() ?? '', /JS finalizer callback failed: async finalizer boom/);
+      assert.match(getLastCallbackError() ?? '', /^async finalizer boom$/);
     } finally {
       clearLastCallbackError();
       deregisterSubscriber('node_async_finalizer_error');
@@ -4352,5 +4376,163 @@ describe('process exit with queued codec callbacks', () => {
       result.stderr,
       /JS response codec decode callback failed: could not queue the callback: Node environment is shutting down/,
     );
+  });
+});
+
+describe('LLM application execution context', () => {
+  const identity = { toJson: (value) => value, fromJson: (value) => value };
+  const request = { headers: {}, content: { model: 'test-model' } };
+  for (const streaming of [false, true]) {
+    it(`preserves isolated context through ${streaming ? 'streaming' : 'unary'} intercepts`, async () => {
+      const { typedLlmExecute, typedLlmStreamExecute } = require('../dist/typed.js');
+      const seen = [];
+      const order = [];
+      const register = streaming ? registerLlmStreamExecutionIntercept : registerLlmExecutionIntercept;
+      const deregister = streaming ? deregisterLlmStreamExecutionIntercept : deregisterLlmExecutionIntercept;
+      register('application-context-outer', 1, async (request, context, next) => {
+        order.push('outer');
+        if (context.executionContext) context.executionContext.data = { changed: true };
+        return next(request);
+      });
+      register('application-context-inner', 2, async (request, context, next) => {
+        order.push('inner');
+        seen.push(context.executionContext);
+        return next(request);
+      });
+      try {
+        for (const supplied of [null, {}, { data: {} }, { data: { private: 'sentinel' } }]) {
+          if (streaming) {
+            const stream = await typedLlmStreamExecute(
+              'context',
+              request,
+              async function* () {
+                yield { chunk: 1 };
+              },
+              () => {},
+              () => ({}),
+              identity,
+              identity,
+              { executionContext: supplied },
+            );
+            assert.deepEqual(await stream.next(), { chunk: 1 });
+            assert.equal(await stream.next(), null);
+          } else {
+            assert.deepEqual(
+              await typedLlmExecute('context', request, () => ({ ok: true }), identity, { executionContext: supplied }),
+              { ok: true },
+            );
+          }
+          assert.deepEqual(seen.at(-1), supplied);
+          assert.deepEqual(order.splice(0), ['outer', 'inner']);
+        }
+      } finally {
+        deregister('application-context-outer');
+        deregister('application-context-inner');
+      }
+    });
+  }
+  it('rejects invalid contexts before calling the provider and ignores inherited properties', async () => {
+    const { typedLlmExecute } = require('../dist/typed.js');
+    for (const value of [[], { unknown: 1 }, { data: null }, { data: [] }, { data: { huge: 'x'.repeat(16384) } }]) {
+      await assert.rejects(
+        typedLlmExecute('invalid', request, () => assert.fail('provider ran'), identity, { executionContext: value }),
+      );
+    }
+    let supplied = {};
+    for (let i = 0; i < 2000; i++) supplied = { child: supplied };
+    await assert.rejects(
+      typedLlmExecute('deep', request, () => assert.fail('provider ran'), identity, { executionContext: supplied }),
+    );
+    registerLlmExecutionIntercept('application-own-context', 1, async (request, context, next) => {
+      assert.deepEqual(context.executionContext, { data: { own: true } });
+      return next(request);
+    });
+    try {
+      await typedLlmExecute('own', request, () => ({}), identity, {
+        executionContext: { data: Object.assign(Object.create({ inherited: true }), { own: true }) },
+      });
+    } finally {
+      deregisterLlmExecutionIntercept('application-own-context');
+    }
+  });
+});
+
+describe('LLM context Unicode integrity', () => {
+  for (const streaming of [false, true]) {
+    it(`preserves literal object keys in ${streaming ? 'streaming' : 'unary'} contexts`, async () => {
+      const { typedLlmExecute, typedLlmStreamExecute } = require('../dist/typed.js');
+      const identity = { toJson: (value) => value, fromJson: (value) => value };
+      const supplied = JSON.parse(
+        '{"data":{"__proto__":{"approved":true},"nested":[{"__proto__":null,"nul\\u0000key":"value"}]}}',
+      );
+      const register = streaming ? registerLlmStreamExecutionIntercept : registerLlmExecutionIntercept;
+      const deregister = streaming ? deregisterLlmStreamExecutionIntercept : deregisterLlmExecutionIntercept;
+      let calls = 0;
+      register('literal-context-keys', 1, async (request, context, next) => {
+        calls++;
+        assert.deepEqual(context.executionContext, supplied);
+        assert.equal(Object.getPrototypeOf(context.executionContext.data), Object.prototype);
+        assert.equal(Object.hasOwn(context.executionContext.data, '__proto__'), true);
+        assert.equal(context.executionContext.data.approved, undefined);
+        assert.equal(Object.hasOwn(context.executionContext.data.nested[0], '__proto__'), true);
+        return next(request);
+      });
+      try {
+        const request = { headers: {}, content: {} };
+        if (streaming) {
+          const stream = await typedLlmStreamExecute(
+            'literal-keys',
+            request,
+            async function* () {
+              yield {};
+            },
+            () => {},
+            () => ({}),
+            identity,
+            identity,
+            { executionContext: supplied },
+          );
+          assert.deepEqual(await stream.next(), {});
+          assert.equal(await stream.next(), null);
+        } else {
+          await typedLlmExecute('literal-keys', request, () => ({}), identity, { executionContext: supplied });
+        }
+        assert.equal(calls, 1);
+      } finally {
+        deregister('literal-context-keys');
+      }
+    });
+  }
+
+  it('rejects unpaired surrogates without running middleware or the provider', async () => {
+    const { typedLlmExecute } = require('../dist/typed.js');
+    const identity = { toJson: (v) => v, fromJson: (v) => v };
+    const request = { headers: {}, content: {} };
+    let middlewareCalls = 0;
+    registerLlmExecutionIntercept('unicode-context', 1, async (request, context, next) => {
+      middlewareCalls++;
+      return next(request);
+    });
+    try {
+      for (const data of [{ ['\uD800']: 1, ['\uFFFD']: 2 }, { value: '\uD800' }, { value: '\uDC00' }]) {
+        await assert.rejects(
+          typedLlmExecute('invalid-unicode', request, () => assert.fail('provider ran'), identity, {
+            executionContext: { data },
+          }),
+          /unpaired UTF-16 surrogate/,
+        );
+      }
+      assert.equal(middlewareCalls, 0);
+      const data = { ['\uD83D\uDE00']: '\uD83D\uDE00', ['\uFFFD']: '\uFFFD' };
+      registerLlmExecutionIntercept('unicode-roundtrip', 2, async (request, context, next) => {
+        assert.deepEqual(context.executionContext, { data });
+        return next(request);
+      });
+      await typedLlmExecute('valid-unicode', request, () => ({}), identity, { executionContext: { data } });
+      assert.equal(middlewareCalls, 1);
+    } finally {
+      deregisterLlmExecutionIntercept('unicode-context');
+      deregisterLlmExecutionIntercept('unicode-roundtrip');
+    }
   });
 });

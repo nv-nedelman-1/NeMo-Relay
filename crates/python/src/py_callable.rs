@@ -30,7 +30,7 @@ use nemo_relay_runtime::api::runtime::subscriber_dispatcher::{
     PublicationBuffer, PublicationContext, capture_nested_publication_buffer, publication_context,
 };
 use nemo_relay_runtime::api::runtime::{
-    EventMetadataInjectorFn, EventSanitizeFn, EventSubscriberFn, LlmConditionalFn,
+    EventMetadataInjectorFn, EventSanitizeFn, EventSubscriberFn, LlmCollector, LlmConditionalFn,
     LlmExecutionContext, LlmExecutionFn, LlmExecutionNextFn, LlmFinalizer, LlmJsonStream,
     LlmRequestInterceptFn, LlmSanitizeRequestContext, LlmSanitizeRequestFn,
     LlmSanitizeResponseContext, LlmSanitizeResponseFn, LlmStreamExecutionFn,
@@ -40,6 +40,7 @@ use nemo_relay_runtime::api::runtime::{
     current_scope_stack,
 };
 use nemo_relay_types::error::{FlowError, Result as FlowResult};
+use pyo3::BoundObject;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -51,6 +52,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use nemo_relay_runtime::api::event::{Event, EventSanitizeFields};
 use nemo_relay_runtime::api::llm::LlmRequest;
 use nemo_relay_runtime::api::tool::{ToolExecutionInterceptOutcome, ToolExecutionResult};
+use nemo_relay_types::codec::redaction::{LlmRequestRedaction, NormalizedEdits};
 use nemo_relay_types::codec::request::AnnotatedLlmRequest as AnnotatedLLMRequest;
 use nemo_relay_types::codec::response::AnnotatedLlmResponse as AnnotatedLLMResponse;
 use nemo_relay_types::codec::traits::{LlmCodec, LlmResponseCodec};
@@ -66,15 +68,21 @@ use crate::py_types::{
 type PyValueFuture = Pin<Box<dyn Future<Output = PyResult<Py<PyAny>>> + Send>>;
 
 fn python_callback_error(error: PyErr) -> FlowError {
-    let exception_type = Python::attach(|py| {
-        error
+    let (message, exception_type) = Python::attach(|py| {
+        let message = error
+            .value(py)
+            .str()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "<exception message unavailable>".to_string());
+        let exception_type = error
             .get_type(py)
             .getattr("__name__")
             .and_then(|name| name.extract::<String>())
-            .unwrap_or_else(|_| "Exception".to_string())
+            .unwrap_or_else(|_| "Exception".to_string());
+        (message, exception_type)
     });
     FlowError::CallbackException {
-        message: error.to_string(),
+        message,
         exception_type,
         source: Some(Arc::new(error)),
     }
@@ -83,6 +91,12 @@ fn python_callback_error(error: PyErr) -> FlowError {
 fn tool_execution_callback_result_error(error: impl std::fmt::Display) -> FlowError {
     FlowError::InvalidArgument(format!(
         "tool execution callback must return ToolExecutionResult; return ToolExecutionResult(payload), not a raw dict: {error}"
+    ))
+}
+
+fn llm_execution_callback_result_error(error: PyErr) -> FlowError {
+    FlowError::InvalidArgument(format!(
+        "LLM provider callback must return a JSON-compatible value: {error}"
     ))
 }
 
@@ -327,6 +341,7 @@ fn split_json_or_future_with_locals(
     py: Python<'_>,
     result: Py<PyAny>,
     task_locals: Option<&TaskLocals>,
+    conversion_error: fn(PyErr) -> FlowError,
 ) -> FlowResult<Result<Json, PyValueFuture>> {
     let bound = result.bind(py);
     if bound.getattr("__await__").is_ok() {
@@ -340,22 +355,20 @@ fn split_json_or_future_with_locals(
         };
         Ok(Err(future))
     } else {
-        let json = py_to_json(bound).map_err(|error| FlowError::Internal(error.to_string()))?;
+        let json = py_to_json(bound).map_err(conversion_error)?;
         Ok(Ok(json))
     }
 }
 
 async fn resolve_json_or_future(
     outcome: FlowResult<Result<Json, PyValueFuture>>,
+    conversion_error: fn(PyErr) -> FlowError,
 ) -> FlowResult<Json> {
     match outcome? {
         Ok(json) => Ok(json),
         Err(future) => {
             let py_result = future.await.map_err(python_callback_error)?;
-            Python::attach(|py| {
-                py_to_json(py_result.bind(py))
-                    .map_err(|e: PyErr| FlowError::Internal(e.to_string()))
-            })
+            Python::attach(|py| py_to_json(py_result.bind(py)).map_err(conversion_error))
         }
     }
 }
@@ -633,33 +646,33 @@ impl PythonExecutionCallback {
     }
 
     fn invoke<
-        Argument,
+        Arguments,
         ImmediateResult,
         ResolvedResult,
-        PrepareArgument,
+        PrepareArguments,
         SplitResult,
         ResolveResult,
         ResolutionFuture,
     >(
         &self,
-        prepare_argument: PrepareArgument,
+        prepare_arguments: PrepareArguments,
         split_result: SplitResult,
         resolve_result: ResolveResult,
     ) -> impl Future<Output = FlowResult<ResolvedResult>>
     + Send
     + use<
-        Argument,
+        Arguments,
         ImmediateResult,
         ResolvedResult,
-        PrepareArgument,
+        PrepareArguments,
         SplitResult,
         ResolveResult,
         ResolutionFuture,
     >
     where
-        Argument: for<'python> IntoPyObject<'python>,
+        Arguments: for<'python> IntoPyObject<'python, Target = PyTuple>,
         ImmediateResult: Send,
-        PrepareArgument: for<'python> FnOnce(Python<'python>) -> FlowResult<Argument> + Send,
+        PrepareArguments: for<'python> FnOnce(Python<'python>) -> FlowResult<Arguments> + Send,
         SplitResult: for<'python> FnOnce(
                 Python<'python>,
                 Py<PyAny>,
@@ -680,7 +693,10 @@ impl PythonExecutionCallback {
                 let (invocation_context, task_locals) =
                     copy_middleware_invocation(python, selected_task_locals)
                         .map_err(|error| FlowError::Internal(error.to_string()))?;
-                let argument = prepare_argument(python)?;
+                let arguments = prepare_arguments(python)?
+                    .into_pyobject(python)
+                    .map_err(|error| python_callback_error(error.into()))?
+                    .into_bound();
                 let loop_callback = loop_affine_callback(
                     python,
                     python_callback.bind(python),
@@ -690,9 +706,13 @@ impl PythonExecutionCallback {
                 .map_err(|error| FlowError::Internal(error.to_string()))?;
                 let result = match invocation_context.as_ref() {
                     Some(context) => {
-                        context.call_method1("run", (loop_callback.bind(python), argument))
+                        let mut context_arguments = Vec::with_capacity(arguments.len() + 1);
+                        context_arguments.push(loop_callback.bind(python).clone());
+                        context_arguments.extend(arguments.iter());
+                        PyTuple::new(python, context_arguments)
+                            .and_then(|args| context.call_method1("run", args))
                     }
-                    None => loop_callback.bind(python).call1((argument,)),
+                    None => loop_callback.bind(python).call1(arguments),
                 }
                 .map_err(python_callback_error)?;
                 split_result(
@@ -1175,7 +1195,7 @@ pub fn wrap_py_tool_request_intercept_fn(py_fn: Py<PyAny>) -> ToolInterceptFn {
         let py_fn = py_fn.clone();
         let task_locals = task_locals_with_running_loop(task_locals.as_ref());
         Box::pin(async move {
-            resolve_json_or_future(Python::attach(|py| {
+            let outcome = Python::attach(|py| {
                 let (invocation_context, task_locals) = copy_middleware_invocation(py, task_locals)
                     .map_err(|error| FlowError::Internal(error.to_string()))?;
                 let py_args =
@@ -1190,9 +1210,14 @@ pub fn wrap_py_tool_request_intercept_fn(py_fn: Py<PyAny>) -> ToolInterceptFn {
                     None => callback.bind(py).call1((name, py_args)),
                 }
                 .map_err(python_callback_error)?;
-                split_json_or_future_with_locals(py, result.unbind(), task_locals.as_ref())
-            }))
-            .await
+                split_json_or_future_with_locals(
+                    py,
+                    result.unbind(),
+                    task_locals.as_ref(),
+                    |error| FlowError::Internal(error.to_string()),
+                )
+            });
+            resolve_json_or_future(outcome, |error| FlowError::Internal(error.to_string())).await
         })
     })
 }
@@ -1212,6 +1237,7 @@ pub fn wrap_py_tool_exec_fn(
         Box::pin(callback.invoke(
             move |python| {
                 json_to_py(python, &arguments)
+                    .map(|argument| (argument,))
                     .map_err(|error| FlowError::Internal(error.to_string()))
             },
             split_py_object_or_future_with_locals,
@@ -1434,7 +1460,8 @@ where
 /// for tool execution intercepts.
 ///
 /// The callback receives a `ToolExecutionContext` carrying the tool name, the
-/// arguments entering this intercept, and the managed `tool_call_id`.
+/// arguments entering this intercept, the managed `tool_call_id`, and optional
+/// invocation-local host `execution_context` separate from arguments and events.
 pub fn wrap_py_tool_exec_intercept_fn(
     py_fn: Py<PyAny>,
 ) -> nemo_relay_runtime::api::runtime::ToolExecutionFn {
@@ -1788,7 +1815,7 @@ pub fn wrap_py_llm_request_intercept_fn(py_fn: Py<PyAny>) -> LlmRequestIntercept
     )
 }
 
-/// Wrap a Python callable `(LlmRequest) -> dict` for LLM execution.
+/// Wrap a Python callable `(LlmRequest) -> Json` for LLM execution.
 /// Supports both sync and async Python callables.
 pub fn wrap_py_llm_exec_fn(
     py_fn: Py<PyAny>,
@@ -1797,11 +1824,16 @@ pub fn wrap_py_llm_exec_fn(
     let callback = PythonExecutionCallback::new(py_fn);
     Box::new(move |request: LlmRequest| {
         Box::pin(callback.invoke(
-            move |_| Ok(PyLLMRequest { inner: request }),
+            move |_| Ok((PyLLMRequest { inner: request },)),
             |python, result, task_locals, _invocation_context| {
-                split_json_or_future_with_locals(python, result, task_locals)
+                split_json_or_future_with_locals(
+                    python,
+                    result,
+                    task_locals,
+                    llm_execution_callback_result_error,
+                )
             },
-            resolve_json_or_future,
+            |outcome| resolve_json_or_future(outcome, llm_execution_callback_result_error),
         ))
     })
 }
@@ -1851,7 +1883,7 @@ pub fn wrap_py_llm_stream_exec_fn(
     })
 }
 
-/// Wrap a Python callable `(Any) -> None` as a collector for streaming LLM calls.
+/// Wrap a sync or async Python callable as a collector for streaming LLM calls.
 ///
 /// The collector is invoked with each intercepted chunk (after stream response
 /// intercepts have been applied). It receives a single JSON-converted Python
@@ -1859,45 +1891,54 @@ pub fn wrap_py_llm_stream_exec_fn(
 /// to a `FlowError::CallbackException` and returned as `Err`, which terminates the
 /// stream. If the callable returns normally (including `None`), the collector
 /// returns `Ok(())`.
-pub fn wrap_py_collector_fn(
-    py_fn: Py<PyAny>,
-) -> Box<dyn FnMut(Json) -> std::result::Result<(), FlowError> + Send> {
-    Box::new(move |chunk: Json| {
-        Python::attach(|py| {
-            let py_chunk = json_to_py(py, &chunk)
-                .map_err(|e| FlowError::Internal(format!("collector json_to_py failed: {e}")))?;
-            py_fn
-                .call1(py, (py_chunk,))
-                .map_err(python_callback_error)?;
-            Ok(())
-        })
+pub fn wrap_py_collector_fn(py_fn: Py<PyAny>) -> LlmCollector {
+    let callback = PythonExecutionCallback::new(py_fn);
+    LlmCollector::new_async(move |chunk: Json| {
+        callback.invoke(
+            move |python| {
+                json_to_py(python, &chunk)
+                    .map(|chunk| (chunk,))
+                    .map_err(|error| {
+                        FlowError::Internal(format!("collector json_to_py failed: {error}"))
+                    })
+            },
+            split_py_object_or_future_with_locals,
+            |outcome| async move { resolve_py_object_or_future(outcome).await.map(|_| ()) },
+        )
     })
 }
 
-/// Wrap a Python callable `() -> Any` as a finalizer for streaming LLM calls.
+/// Wrap a sync or async Python callable taking no arguments as a finalizer.
 ///
-/// The finalizer is called once when the stream is fully consumed or explicitly
-/// closed. Its return value is converted from a Python object to
-/// `serde_json::Value` (Json) and used as the aggregated response.
+/// Called once at completion or explicit close. Await its result before JSON
+/// conversion, retaining failures so the Python stream can re-raise them.
 pub fn wrap_py_finalizer_fn(
     python_callable: Py<PyAny>,
 ) -> (LlmFinalizer, Arc<Mutex<Option<FlowError>>>) {
+    let callback = PythonExecutionCallback::new(python_callable);
     let finalizer_error = Arc::new(Mutex::new(None));
     let retained_finalizer_error = Arc::clone(&finalizer_error);
-    let finalizer = LlmFinalizer::Fallible(Box::new(move || {
-        let finalizer_result = Python::attach(|python| {
-            let response = python_callable
-                .call0(python)
-                .map_err(python_callback_error)?;
-            py_to_json(response.bind(python)).map_err(python_callback_error)
-        });
-        if let Err(error) = &finalizer_result {
-            *retained_finalizer_error
-                .lock()
-                .expect("stream finalizer error") = Some(error.clone());
+    let finalizer = LlmFinalizer::new_async(move || {
+        let result = callback.invoke(
+            |python| Ok(PyTuple::empty(python).unbind()),
+            split_py_object_or_future_with_locals,
+            |outcome| async move {
+                let response = resolve_py_object_or_future(outcome).await?;
+                Python::attach(|python| {
+                    py_to_json(response.bind(python)).map_err(python_callback_error)
+                })
+            },
+        );
+        async move {
+            let finalizer_result = result.await;
+            if let Err(error) = &finalizer_result {
+                *retained_finalizer_error
+                    .lock()
+                    .expect("stream finalizer error") = Some(error.clone());
+            }
+            finalizer_result
         }
-        finalizer_result
-    }));
+    });
     (finalizer, finalizer_error)
 }
 
@@ -2297,7 +2338,30 @@ pub(crate) struct PyLlmCodecWrapper {
 unsafe impl Send for PyLlmCodecWrapper {}
 unsafe impl Sync for PyLlmCodecWrapper {}
 
+impl LlmRequestRedaction for PyLlmCodecWrapper {
+    fn edit_request(
+        &self,
+        original: &LlmRequest,
+        edits: NormalizedEdits<'_>,
+    ) -> FlowResult<Option<LlmRequest>> {
+        Ok(nemo_relay_codecs::edit_normalized_request(
+            self, original, edits,
+        ))
+    }
+}
+
 impl LlmCodec for PyLlmCodecWrapper {
+    fn redaction(&self) -> Option<&dyn LlmRequestRedaction> {
+        let enabled = Python::attach(|py| {
+            self.py_codec
+                .bind(py)
+                .getattr("supports_request_redaction")
+                .and_then(|value| value.extract::<bool>())
+                .unwrap_or(false)
+        });
+        enabled.then_some(self)
+    }
+
     fn decode(&self, request: &LlmRequest) -> FlowResult<AnnotatedLLMRequest> {
         Python::attach(|py| {
             let py_req = PyLLMRequest {

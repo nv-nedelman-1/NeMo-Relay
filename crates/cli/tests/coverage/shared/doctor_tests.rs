@@ -217,14 +217,14 @@ fn agent_version_diagnostics_separate_unverified_optional_and_required_failures(
     let mut details = Vec::new();
     apply_agent_version_status(
         CodingAgent::Pi,
-        Some("0.85.0"),
+        Some("1.6.1"),
         true,
         false,
         &mut status,
         &mut details,
     );
     assert_eq!(status, Status::Warn);
-    assert!(details.iter().any(|detail| detail.contains("0.84")));
+    assert!(details.iter().any(|detail| detail.contains("1.6.0")));
 
     let mut status = Status::Pass;
     let mut details = Vec::new();
@@ -609,10 +609,13 @@ fn exit_code_fails_when_agent_readiness_fails() {
         command: "codex".into(),
         path: None,
         version: None,
-        annotation: "configured command not found on $PATH".into(),
+        annotation: "configured command not found on PATH".into(),
         checks: Vec::new(),
     });
     assert_eq!(exit_code(&report), 1);
+    let output = format_human(&report);
+    let variable = if cfg!(windows) { "%PATH%" } else { "$PATH" };
+    assert!(output.contains(&format!("not on {variable}")), "{output}");
 }
 
 #[tokio::test]
@@ -856,7 +859,7 @@ fn format_human_uses_symbols_for_agent_statuses() {
             configured: true,
             command: "pi".into(),
             path: Some(PathBuf::from("/bin/pi")),
-            version: Some("0.84.0".into()),
+            version: Some("1.6.0".into()),
             annotation: "hooks: emitted by the extension".into(),
             checks: vec![Check {
                 name: "pi extension load path",
@@ -1001,6 +1004,62 @@ fn dynamic_plugin_diagnostic_checks_distinguish_registry_and_host_config_sources
     let check = dynamic_plugin_host_config_check(&present);
     assert_eq!(check.status, Status::Info);
     assert!(check.details.contains("host-owned config present"));
+}
+
+#[tokio::test]
+async fn collect_report_warns_about_unknown_keys_in_cross_file_presets() {
+    let _guard = PLUGIN_CONFIG_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg");
+    let user = xdg.join("nemo-relay");
+    let system = temp.path().join("system");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::create_dir_all(&system).unwrap();
+    std::fs::write(
+        system.join("config.toml"),
+        "[presets.team.upstream]\nmisspeled = 1\n[presets.valid.upstream]\nresponse_timeout_secs = 25\n",
+    )
+    .unwrap();
+    let _environment = EnvScope::set(&[
+        ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+        (
+            "NEMO_RELAY_TEST_SYSTEM_CONFIG_DIR",
+            Some(system.as_os_str()),
+        ),
+        ("NEMO_RELAY_TEST_SKIP_IMPLICIT_CONFIG", None),
+    ]);
+    let previous_system = crate::configuration::set_test_system_config_dir(Some(system));
+    for prepared in [false, true] {
+        for (selection, status, details) in [
+            (
+                "preset = 'team'\n",
+                Status::Warn,
+                "unknown keys ignored: upstream.misspeled",
+            ),
+            ("preset = 'valid'\n", Status::Pass, "valid"),
+            ("", Status::Pass, "valid"),
+        ] {
+            std::fs::write(user.join("config.toml"), selection).unwrap();
+            let report = collect_report(
+                None,
+                DoctorProbeMode::Offline,
+                &GatewayOverrides {
+                    prepared: prepared.then(|| {
+                        Arc::new(crate::configuration::PreparedConfig::load(None).unwrap())
+                    }),
+                    ..GatewayOverrides::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                report.configuration.resolution.status, status,
+                "selection={selection:?}, prepared={prepared}"
+            );
+            assert_eq!(report.configuration.resolution.details, details);
+        }
+    }
+    crate::configuration::set_test_system_config_dir(previous_system);
 }
 
 #[tokio::test]
@@ -1282,45 +1341,6 @@ async fn doctor_accepts_symlinked_gateway_and_plugin_configuration_under_a_direc
 
 #[tokio::test]
 async fn component_diagnostics_cover_disabled_malformed_and_explicit_sink_configuration() {
-    let disabled_cache: PluginConfig = serde_json::from_value(json!({
-        "version": 1,
-        "components": [{
-            "kind": "adaptive",
-            "enabled": false,
-            "config": {"response_cache": {"ttl_seconds": 60}}
-        }]
-    }))
-    .unwrap();
-    let mut checks = Vec::new();
-    collect_response_cache_component_checks(
-        &mut checks,
-        &disabled_cache,
-        false,
-        DoctorProbeMode::Offline,
-    )
-    .await;
-    assert_eq!(checks[0].status, Status::Info);
-    assert!(checks[0].details.contains("adaptive plugin disabled"));
-
-    let malformed_cache: PluginConfig = serde_json::from_value(json!({
-        "version": 1,
-        "components": [{
-            "kind": "adaptive",
-            "config": {"response_cache": "not-an-object"}
-        }]
-    }))
-    .unwrap();
-    let mut checks = Vec::new();
-    collect_response_cache_component_checks(
-        &mut checks,
-        &malformed_cache,
-        false,
-        DoctorProbeMode::Offline,
-    )
-    .await;
-    assert_eq!(checks[0].status, Status::Fail);
-    assert!(checks[0].details.contains("invalid response_cache config"));
-
     let malformed_pricing: PluginConfig = serde_json::from_value(json!({
         "version": 1,
         "components": [{"kind": "pricing", "config": {"sources": "invalid"}}]
@@ -1361,6 +1381,50 @@ fn diagnostic_layer_status_rejects_toml_syntax_before_shape_validation() {
     let layer = layer_status(&invalid);
     assert_eq!(layer.status, Status::Fail);
     assert!(layer.details.contains("invalid TOML"));
+}
+
+#[test]
+fn layer_status_warns_about_unknown_root_config_keys_without_disabling_the_layer() {
+    let temp = tempfile::tempdir().unwrap();
+    for (name, text, unknown_key) in [
+        ("root-value", "misspeled = true\n", Some("misspeled")),
+        (
+            "root-table",
+            "[upstreem]\nopenai_base_url = 'https://team.example/v1'\n",
+            Some("upstreem"),
+        ),
+        (
+            "selected-preset",
+            "preset = 'team'\n[presets.team.upstreem]\nopenai_base_url = 'https://team.example/v1'\n",
+            Some("upstreem"),
+        ),
+        (
+            "valid-preset",
+            "preset = 'team'\n[presets.team.upstream]\nopenai_base_url = 'https://team.example/v1'\n",
+            None,
+        ),
+        (
+            "inactive-preset",
+            "[presets.unused.upstreem]\nopenai_base_url = 'https://team.example/v1'\n",
+            None,
+        ),
+    ] {
+        let path = temp.path().join(format!("{name}.toml"));
+        std::fs::write(&path, text).unwrap();
+        let layer = layer_status(&path);
+        assert!(layer.active, "{name}");
+        match unknown_key {
+            Some(key) => {
+                assert_eq!(layer.status, Status::Warn, "{name}");
+                assert_eq!(
+                    layer.details,
+                    format!("unknown keys ignored: {key}"),
+                    "{name}"
+                );
+            }
+            None => assert_eq!(layer.status, Status::Pass, "{name}"),
+        }
+    }
 }
 
 #[test]
@@ -1657,10 +1721,56 @@ fn collect_completions_reports_shell_specific_paths() {
     assert!(checks[0].details.contains("_nemo-relay"));
 
     drop(_env);
-    let _env = EnvScope::set(&[("SHELL", Some(std::ffi::OsStr::new("/bin/fish")))]);
+    let fish_completion = temp
+        .path()
+        .join(".config")
+        .join("fish")
+        .join("completions")
+        .join("nemo-relay.fish");
+    std::fs::create_dir_all(fish_completion.parent().unwrap()).unwrap();
+    std::fs::write(&fish_completion, "complete -c nemo-relay\n").unwrap();
+    for xdg_config_home in [None, Some(std::ffi::OsStr::new(""))] {
+        let _env = EnvScope::set(&[
+            ("SHELL", Some(std::ffi::OsStr::new("/bin/fish"))),
+            ("XDG_CONFIG_HOME", xdg_config_home),
+        ]);
+        let checks = collect_completions(Some(temp.path()));
+        assert_eq!(checks[0].status, Status::Pass);
+        assert!(
+            checks[0]
+                .details
+                .contains(fish_completion.to_str().unwrap())
+        );
+    }
+
+    let config_dir = temp.path().join("config");
+    let selected_completion = config_dir
+        .join("fish")
+        .join("completions")
+        .join("nemo-relay.fish");
+    let _env = EnvScope::set(&[
+        ("SHELL", Some(std::ffi::OsStr::new("/bin/fish"))),
+        ("XDG_CONFIG_HOME", Some(config_dir.as_os_str())),
+    ]);
     let checks = collect_completions(Some(temp.path()));
     assert_eq!(checks[0].status, Status::Info);
-    assert!(checks[0].details.contains("nemo-relay.fish"));
+    assert!(
+        checks[0]
+            .details
+            .contains(selected_completion.to_str().unwrap())
+    );
+
+    std::fs::create_dir_all(selected_completion.parent().unwrap()).unwrap();
+    std::fs::write(&selected_completion, "complete -c nemo-relay\n").unwrap();
+    for home in [Some(temp.path()), None] {
+        let checks = collect_completions(home);
+        assert_eq!(checks[0].status, Status::Pass);
+        assert!(
+            checks[0]
+                .details
+                .contains(selected_completion.to_str().unwrap())
+        );
+    }
 
     drop(_env);
     let _env = EnvScope::set(&[("SHELL", None)]);
@@ -2445,280 +2555,6 @@ async fn collect_observability_registers_adaptive_before_validation() {
             .details
             .contains("plugin component kind 'adaptive' is unsupported")),
         "doctor should register adaptive before plugin validation: {checks:?}"
-    );
-}
-
-#[tokio::test]
-async fn collect_observability_reports_response_cache_on_when_configured() {
-    // The response cache is a section of the adaptive component; doctor should
-    // find it and report the in-memory backend reachable.
-    let gateway = GatewayConfig {
-        plugin_config: Some(serde_json::json!({
-            "version": 1,
-            "components": [
-                {
-                    "kind": "adaptive",
-                    "enabled": true,
-                    "config": {
-                        "response_cache": {
-                            "ttl_seconds": 3600,
-                            "namespace": "doctor-test",
-                            "backend": { "kind": "in_memory" }
-                        }
-                    }
-                }
-            ]
-        })),
-        ..GatewayConfig::default()
-    };
-
-    let checks = collect_live_observability(&gateway).await;
-
-    let cache = checks
-        .iter()
-        .find(|check| check.name == "Response cache")
-        .expect("a Response cache check should be present");
-    assert_eq!(cache.status, Status::Pass, "checks: {checks:?}");
-    assert!(
-        cache.details.contains("in_memory") && cache.details.contains("reachable"),
-        "details: {}",
-        cache.details
-    );
-}
-
-#[tokio::test]
-async fn collect_observability_skips_redis_response_cache_probe_offline() {
-    let gateway = GatewayConfig {
-        plugin_config: Some(serde_json::json!({
-            "version": 1,
-            "components": [
-                {
-                    "kind": "adaptive",
-                    "enabled": true,
-                    "config": {
-                        "response_cache": {
-                            "ttl_seconds": 3600,
-                            "namespace": "doctor-test",
-                            "backend": {
-                                "kind": "redis",
-                                "config": {
-                                    "url": "redis://127.0.0.1:6379",
-                                    "key_prefix": "doctor-test:"
-                                }
-                            },
-                            "tools": {
-                                "enabled": true,
-                                "overrides": {
-                                    "docs_*": { "cacheable": true }
-                                }
-                            }
-                        }
-                    }
-                }
-            ]
-        })),
-        ..GatewayConfig::default()
-    };
-
-    let checks = collect_offline_observability(&gateway).await;
-
-    let cache = checks
-        .iter()
-        .find(|check| check.name == "Response cache")
-        .expect("a Response cache check should be present");
-    assert_eq!(cache.status, Status::Info, "checks: {checks:?}");
-    assert_eq!(
-        cache.details,
-        "configured; live redis backend probe skipped (--offline)"
-    );
-    let tools = checks
-        .iter()
-        .find(|check| check.name == "Response cache (tools)")
-        .expect("a Response cache (tools) check should be present");
-    assert_eq!(tools.status, Status::Info, "checks: {checks:?}");
-    assert!(
-        tools.details.contains("on") && tools.details.contains("1 cacheable override"),
-        "details: {}",
-        tools.details
-    );
-}
-
-#[tokio::test]
-async fn collect_observability_fails_invalid_redis_response_cache_target_offline() {
-    let gateway = GatewayConfig {
-        plugin_config: Some(serde_json::json!({
-            "version": 1,
-            "components": [
-                {
-                    "kind": "adaptive",
-                    "enabled": true,
-                    "config": {
-                        "response_cache": {
-                            "ttl_seconds": 3600,
-                            "namespace": "doctor-test",
-                            "backend": {
-                                "kind": "redis",
-                                "config": {
-                                    "url": "not-a-redis-url",
-                                    "key_prefix": "doctor-test:"
-                                }
-                            }
-                        }
-                    }
-                }
-            ]
-        })),
-        ..GatewayConfig::default()
-    };
-
-    let checks = collect_offline_observability(&gateway).await;
-
-    let cache = checks
-        .iter()
-        .find(|check| check.name == "Response cache")
-        .expect("a Response cache check should be present");
-    assert_eq!(cache.status, Status::Fail, "checks: {checks:?}");
-    assert!(
-        cache.details.contains("invalid backend target"),
-        "details: {}",
-        cache.details
-    );
-    assert!(
-        cache.details.contains("redis client"),
-        "details: {}",
-        cache.details
-    );
-    assert!(
-        !cache.details.contains("probe skipped"),
-        "must not report skipped for an invalid backend target"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn response_cache_backend_check_reports_timeout() {
-    let check = response_cache_backend_check(std::future::pending()).await;
-
-    assert_eq!(check.name, "Response cache");
-    assert_eq!(check.status, Status::Fail);
-    assert_eq!(
-        check.details,
-        "backend not reachable: probe timed out after 2s"
-    );
-}
-
-#[tokio::test]
-async fn response_cache_backend_check_preserves_backend_error() {
-    let check = response_cache_backend_check(async { Err("connection refused".to_string()) }).await;
-
-    assert_eq!(check.name, "Response cache");
-    assert_eq!(check.status, Status::Fail);
-    assert_eq!(check.details, "backend not reachable: connection refused");
-}
-
-#[tokio::test]
-async fn collect_observability_reports_response_cache_not_configured_without_section() {
-    // Adaptive present but no `response_cache` section -> reported as not configured.
-    let gateway = GatewayConfig {
-        plugin_config: Some(serde_json::json!({
-            "version": 1,
-            "components": [
-                { "kind": "adaptive", "enabled": true, "config": { "version": 1 } }
-            ]
-        })),
-        ..GatewayConfig::default()
-    };
-
-    let checks = collect_live_observability(&gateway).await;
-
-    let cache = checks
-        .iter()
-        .find(|check| check.name == "Response cache")
-        .expect("a Response cache check should be present");
-    assert_eq!(cache.status, Status::Info);
-    assert!(
-        cache.details.contains("not configured"),
-        "details: {}",
-        cache.details
-    );
-}
-
-#[tokio::test]
-async fn collect_observability_reports_response_cache_fail_when_config_invalid() {
-    // An invalid section (ttl_seconds = 0) must not be reported as a reachable
-    // "Pass" alongside the validation failure.
-    let gateway = GatewayConfig {
-        plugin_config: Some(serde_json::json!({
-            "version": 1,
-            "components": [
-                {
-                    "kind": "adaptive",
-                    "enabled": true,
-                    "config": { "response_cache": { "ttl_seconds": 0 } }
-                }
-            ]
-        })),
-        ..GatewayConfig::default()
-    };
-
-    let checks = collect_live_observability(&gateway).await;
-
-    let cache = checks
-        .iter()
-        .find(|check| check.name == "Response cache")
-        .expect("a Response cache check should be present");
-    assert_eq!(cache.status, Status::Fail);
-    assert!(
-        cache.details.contains("config invalid"),
-        "details: {}",
-        cache.details
-    );
-    assert!(
-        !cache.details.contains("reachable"),
-        "must not claim reachable for an invalid config"
-    );
-}
-
-#[tokio::test]
-async fn collect_observability_reports_tool_cache_surface_for_cacheable_overrides() {
-    let gateway = GatewayConfig {
-        plugin_config: Some(serde_json::json!({
-            "version": 1,
-            "components": [
-                {
-                    "kind": "adaptive",
-                    "enabled": true,
-                    "config": {
-                        "response_cache": {
-                            "ttl_seconds": 3600,
-                            "namespace": "doctor-tool-cache-test",
-                            "backend": { "kind": "in_memory" },
-                            "tools": {
-                                "enabled": true,
-                                "overrides": {
-                                    "docs_*": { "cacheable": true }
-                                }
-                            }
-                        }
-                    }
-                }
-            ]
-        })),
-        ..GatewayConfig::default()
-    };
-
-    let checks = collect_live_observability(&gateway).await;
-
-    let tools = checks
-        .iter()
-        .find(|check| check.name == "Response cache (tools)")
-        .expect("a tool-surface check should be present when tools.enabled");
-    assert_eq!(tools.status, Status::Info, "checks: {checks:?}");
-    assert!(
-        tools.details.contains("on")
-            && tools.details.contains("0 cacheable class")
-            && tools.details.contains("1 cacheable override"),
-        "details: {}",
-        tools.details
     );
 }
 
@@ -3521,7 +3357,7 @@ fn format_agents_json_matches_doctor_agents_shape() {
             configured: true,
             command: "pi".into(),
             path: Some(PathBuf::from("/opt/homebrew/bin/pi")),
-            version: Some("0.84.0".into()),
+            version: Some("1.6.0".into()),
             annotation: "hooks: emitted by the extension".into(),
             checks: vec![Check {
                 name: "pi extension load path",
@@ -4185,4 +4021,49 @@ fn doctor_otlp_files_reject_parent_traversal_before_probing() {
     assert!(!temp.path().join("missing").exists());
     assert!(!temp.path().join("unused").exists());
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn doctor_rejects_enabled_removed_guardrails_and_accepts_disabled_entries() {
+    let _guard = PLUGIN_CONFIG_TEST_LOCK.lock().await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("plugins.toml");
+    for mode in ["local", "remote"] {
+        for enabled in [true, false] {
+            std::fs::write(&path, format!(
+                "[[components]]\nkind = \"nemo_guardrails\"\nenabled = {enabled}\n[components.config]\nmode = \"{mode}\"\n"
+            )).unwrap();
+            let validation = collect_plugin_host_validation(
+                &ResolvedConfig::default(),
+                &GatewayOverrides {
+                    plugin_config_path: Some(path.clone()),
+                    ..GatewayOverrides::default()
+                },
+            );
+            let mut doctor = empty_report();
+            doctor.configuration.plugin_host_validation = validation;
+            assert_eq!(exit_code(&doctor), if enabled { 1 } else { 0 });
+            if enabled {
+                assert_eq!(
+                    doctor.configuration.plugin_host_validation.status,
+                    Status::Fail
+                );
+                let human = format_human(&doctor);
+                assert!(human.contains("removed in 1.0"), "{human}");
+                assert!(human.contains("migration-guides"), "{human}");
+                let json: serde_json::Value =
+                    serde_json::from_str(&format_json(&doctor).unwrap()).unwrap();
+                let diagnostics = &json["configuration"]["plugin_host_validation"]["report"]["config"]
+                    ["diagnostics"];
+                assert!(
+                    diagnostics
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|d| d["level"] == "error"
+                            && d["message"].as_str().unwrap().contains("removed in 1.0"))
+                );
+            }
+        }
+    }
 }

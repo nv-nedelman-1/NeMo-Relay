@@ -53,7 +53,7 @@ fn v1_render_is_deterministic_and_contains_only_deployment_constants() {
     let first = render_bundle(&spec).unwrap();
     let second = render_bundle(&spec).unwrap();
     assert_eq!(first.manifest, second.manifest);
-    assert_eq!(first.artifacts.len(), 13);
+    assert_eq!(first.artifacts.len(), 14);
     for (left, right) in first.artifacts.iter().zip(&second.artifacts) {
         assert_eq!(left.path, right.path);
         assert_eq!(left.bytes, right.bytes);
@@ -321,10 +321,71 @@ fn v1_artifact_bytes_do_not_depend_on_binary_or_platform_versioning() {
 }
 
 #[test]
+fn codex_cwd_uses_the_target_dispatcher_directory() {
+    for (platform, dispatcher, directory) in [
+        (
+            ManagedPlatform::Macos,
+            "/opt/nvidia/bin/nemo-relay",
+            "/opt/nvidia/bin",
+        ),
+        (
+            ManagedPlatform::Linux,
+            "/opt/nvidia/bin/nemo-relay",
+            "/opt/nvidia/bin",
+        ),
+        (ManagedPlatform::Linux, "/nemo-relay", "/"),
+        (
+            ManagedPlatform::Linux,
+            "/opt/nvidia:/nemo-relay",
+            "/opt/nvidia:",
+        ),
+        (
+            ManagedPlatform::Windows,
+            "C:/ProgramData/NVIDIA/NeMoRelay/nemo-relay.exe",
+            "C:/ProgramData/NVIDIA/NeMoRelay",
+        ),
+        (
+            ManagedPlatform::Windows,
+            r"C:\ProgramData\NVIDIA\NeMoRelay\nemo-relay.exe",
+            r"C:\ProgramData\NVIDIA\NeMoRelay",
+        ),
+        (ManagedPlatform::Windows, "C:/nemo-relay.exe", "C:/"),
+        (ManagedPlatform::Windows, r"C:\nemo-relay.exe", r"C:\"),
+        (
+            ManagedPlatform::Windows,
+            "//server/share/nemo-relay.exe",
+            "//server/share",
+        ),
+        (
+            ManagedPlatform::Windows,
+            r"\\server\share\nemo-relay.exe",
+            r"\\server\share",
+        ),
+    ] {
+        let spec = ManagedBundleSpec::new(
+            "https://relay.example.com:443",
+            dispatcher,
+            platform,
+            [ManagedAgent::Codex],
+        )
+        .unwrap();
+        let rendered = render_bundle(&spec).unwrap();
+        let mcp = rendered
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.path == "codex/plugin-v1/.mcp.json")
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&mcp.bytes).unwrap();
+        assert_eq!(value["nemo-relay"]["cwd"], directory, "{dispatcher}");
+        assert_eq!(value["nemo-relay"]["command"], dispatcher);
+    }
+}
+
+#[test]
 fn canonical_v1_bundle_matches_the_golden_digest() {
     // This digest pins the v1 manifest and every artifact byte for a canonical deployment,
     // including the supported hook set. Update it only for intentional bundle changes.
-    const GOLDEN_SHA256: &str = "efad197e507325c5cb825a5ce62828cb910f716ea3399de02f0956095ca9787c";
+    const GOLDEN_SHA256: &str = "ffec5d0380d24f97bb2f3a6047cfb34ef8e5568c12354e59eff5b351f43ef83c";
     let rendered = render_bundle(&spec([
         ManagedAgent::Codex,
         ManagedAgent::ClaudeCode,
@@ -384,6 +445,85 @@ fn write_is_create_only_and_existing_exact_bundle_is_not_rewritten() {
         std::fs::read_to_string(root.join("codex/settings-v1/config.toml")).unwrap(),
         "changed\n"
     );
+}
+
+#[test]
+fn older_bundle_reports_replacement_steps_without_rewriting_it() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("old-bundle");
+    let spec = spec([
+        ManagedAgent::Codex,
+        ManagedAgent::ClaudeCode,
+        ManagedAgent::Pi,
+    ]);
+    let mut old = render_bundle(&spec).unwrap();
+    // Model an internally consistent v1 bundle from before Claude gateway hints.
+    let settings = old
+        .artifacts
+        .iter_mut()
+        .find(|artifact| artifact.path == "claude-code/settings-v1/managed-settings.json")
+        .unwrap();
+    let mut value: Value = serde_json::from_slice(&settings.bytes).unwrap();
+    assert!(
+        value["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove("CLAUDE_CODE_GATEWAY_HINT_HEADERS")
+            .is_some()
+    );
+    settings.bytes = json_bytes(&value).unwrap();
+    let mut manifest: ManagedManifest = serde_json::from_slice(&old.manifest).unwrap();
+    let entry = manifest
+        .artifacts
+        .iter_mut()
+        .find(|artifact| artifact.path == settings.path)
+        .unwrap();
+    entry.byte_length = settings.bytes.len() as u64;
+    entry.sha256 = sha256_hex(&settings.bytes);
+    old.manifest = json_bytes(&manifest).unwrap();
+    let old_digest = rendered_bundle_digest(&old);
+    let before = old
+        .artifacts
+        .iter()
+        .map(|artifact| (artifact.path, artifact.bytes.clone()))
+        .chain(std::iter::once((MANIFEST_FILE, old.manifest.clone())))
+        .collect::<Vec<_>>();
+    std::fs::create_dir(&root).unwrap();
+    write_rendered_bundle(&root, old).unwrap();
+
+    let refresh_error = refresh_bundle(&root, &old_digest).unwrap_err().to_string();
+    let reuse_error = write_new_bundle(&root, &spec).unwrap_err().to_string();
+    assert_eq!(refresh_error, reuse_error);
+    for guidance in [
+        "different Relay release or modified",
+        "nemo-relay daemon managed-bundle --output <new-directory>",
+        "same daemon address, dispatcher command, platform, and agents",
+        "update agent launch paths",
+        "provision its new SHA-256 separately",
+        "cannot be regenerated in place",
+    ] {
+        assert!(refresh_error.contains(guidance), "{refresh_error}");
+    }
+    let report = crate::doctor::collect_managed_bundle_report(&root, &old_digest);
+    assert_eq!(report.managed_bundle.status, crate::doctor::Status::Fail);
+    assert_eq!(report.managed_bundle.details, refresh_error);
+    for json in [false, true] {
+        assert_eq!(
+            crate::doctor::run_managed_bundle_doctor(&root, &old_digest, json).unwrap(),
+            std::process::ExitCode::FAILURE
+        );
+    }
+    for (path, bytes) in before {
+        assert_eq!(std::fs::read(root.join(path)).unwrap(), bytes, "{path}");
+    }
+
+    let replacement = directory.path().join("replacement-bundle");
+    let new_digest = write_new_bundle(&replacement, &spec).unwrap();
+    assert_ne!(old_digest, new_digest);
+    let token = credential();
+    let _environment = managed_environment(&token);
+    refresh_bundle(&replacement, &new_digest).unwrap();
+    assert!(refresh_bundle(&replacement, &old_digest).is_err());
 }
 
 #[test]
@@ -747,6 +887,9 @@ fn spec_rejects_mutable_or_unsafe_inputs() {
             "C:\\Windows\\Temp\\nemo-relay.exe",
         ),
         (ManagedPlatform::Windows, "/opt/nvidia/nemo-relay"),
+        (ManagedPlatform::Windows, r"\\server\share"),
+        (ManagedPlatform::Windows, "//server/share"),
+        (ManagedPlatform::Windows, r"\\server"),
     ] {
         assert!(
             ManagedBundleSpec::new(

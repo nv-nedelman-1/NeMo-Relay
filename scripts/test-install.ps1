@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [CmdletBinding()]
-param()
+param([switch]$ReleaseLookupOnly)
 
 $ErrorActionPreference = 'Stop'
 
@@ -102,6 +102,106 @@ function Assert-Failure {
     Assert-True ($RunStatus -ne 0) "expected failure: $RunOutput"
 }
 
+function Test-ReleaseLookup {
+    Add-Type -AssemblyName System.Net.Http
+    # Load only the lookup and error functions, without running the installer or changing PATH.
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$parseErrors)
+    Assert-True ($parseErrors.Count -eq 0) 'installer has syntax errors'
+    foreach ($definition in $ast.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -in @('Fail', 'Get-ReleaseVersion')
+    }, $false)) {
+        Invoke-Expression $definition.Extent.Text
+    }
+    $GitHubApiUrl = 'https://api.github.com/repos/NVIDIA/NeMo-Relay'
+    $originalToken = $env:GH_TOKEN
+    $originalLookupVersion = $env:NEMO_RELAY_VERSION
+    function Invoke-RestMethod {
+        param($Uri, $Headers, $TimeoutSec)
+        Assert-True ($Uri -eq "$GitHubApiUrl/releases/latest") 'unexpected API URL'
+        Assert-True ($TimeoutSec -eq 300) 'missing API timeout'
+        if ($scenario -eq 'pinned') { throw 'pinned version attempted an API lookup' }
+        if ($env:GH_TOKEN) {
+            Assert-True ($Headers.Authorization -eq "Bearer $env:GH_TOKEN") 'missing API authentication'
+        }
+        else {
+            Assert-True (-not $Headers.ContainsKey('Authorization')) 'unexpected API authentication'
+        }
+        if ($scenario -in @('success', 'authenticated')) { return @{ tag_name = 'v1.0.0' } }
+        if ($scenario -eq 'malformed') { return @{ not_tag_name = '1.0.0' } }
+        $exception = New-Object System.Exception 'mock request failure'
+        if ($scenario -ne 'transport') {
+            $exception | Add-Member NoteProperty Response ([pscustomobject]@{ StatusCode = $status; Headers = $responseHeaders })
+        }
+        $record = New-Object System.Management.Automation.ErrorRecord $exception, 'MockApiError', 'InvalidOperation', $null
+        $record.ErrorDetails = New-Object System.Management.Automation.ErrorDetails $body
+        throw $record
+    }
+    try {
+        foreach ($headerType in @('WindowsPowerShell', 'PowerShell7')) {
+            foreach ($scenario in @('success', 'authenticated', 'pinned', 'primary', 'secondary', 'retry-after', 'too-many-requests', 'forbidden', 'unauthorized', 'not-found', 'server-error', 'transport', 'malformed')) {
+                $script:TestsRun++
+                $env:NEMO_RELAY_VERSION = ''
+                $env:GH_TOKEN = ''
+                $status = 403
+                $body = '{"message":"Forbidden"}'
+                if ($headerType -eq 'WindowsPowerShell') {
+                    $responseHeaders = New-Object System.Net.WebHeaderCollection
+                }
+                else {
+                    $responseHeaders = (New-Object System.Net.Http.HttpResponseMessage).Headers
+                }
+                switch ($scenario) {
+                    'authenticated' { $env:GH_TOKEN = 'mock-secret-token' }
+                    'pinned' { $env:NEMO_RELAY_VERSION = '1.0.0-rc.1' }
+                    'primary' { $responseHeaders.Add('X-RateLimit-Remaining', '0') }
+                    'secondary' { $body = '{"message":"You have exceeded a secondary rate limit."}' }
+                    'retry-after' { $responseHeaders.Add('Retry-After', '60') }
+                    'too-many-requests' { $status = 429 }
+                    'unauthorized' { $status = 401 }
+                    'not-found' { $status = 404 }
+                    'server-error' { $status = 500 }
+                }
+                $message = ''
+                try { $resolvedVersion = Get-ReleaseVersion }
+                catch { $message = $_.Exception.Message }
+                switch ($scenario) {
+                    { $_ -in @('success', 'authenticated') } {
+                        Assert-True ($message -eq '' -and $resolvedVersion -eq '1.0.0') "lookup failed: $message"
+                    }
+                    'pinned' {
+                        Assert-True ($message -eq '' -and $resolvedVersion -eq '1.0.0-rc.1') "pinned lookup failed: $message"
+                    }
+                    'malformed' {
+                        Assert-Contains $message 'latest release response did not contain a tag name'
+                    }
+                    { $_ -in @('primary', 'secondary', 'retry-after', 'too-many-requests') } {
+                        Assert-Contains $message 'GitHub API rate limit reached'
+                        Assert-Contains $message 'NEMO_RELAY_VERSION'
+                        Assert-Contains $message 'GH_TOKEN'
+                    }
+                    default {
+                        Assert-True ($message -eq 'nemo-relay installer: could not resolve the latest stable release') "unexpected error: $message"
+                    }
+                }
+            }
+        }
+    }
+    finally {
+        $env:GH_TOKEN = $originalToken
+        $env:NEMO_RELAY_VERSION = $originalLookupVersion
+    }
+}
+
+Test-ReleaseLookup
+if ($ReleaseLookupOnly) {
+    Write-Output "PASS: $TestsRun release lookup scenarios"
+    exit 0
+}
+
 $UserEnvironmentKey = Open-UserEnvironmentKey
 try {
     $OriginalUserPath = $UserEnvironmentKey.GetValue(
@@ -173,13 +273,54 @@ try {
     Assert-PathContains $processPath $InstallDir
     Assert-NoTemporaryFiles $InstallDir
 
+    # Historical backups are collected without touching lookalikes or directories.
+    $staleBackup = Join-Path $InstallDir ('.nemo-relay.backup.' + [guid]::NewGuid().ToString('N'))
+    $unrelatedBackup = Join-Path $InstallDir '.nemo-relay.backup.keep'
+    $backupDirectory = Join-Path $InstallDir ('.nemo-relay.backup.' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType File -Path $staleBackup, $unrelatedBackup | Out-Null
+    New-Item -ItemType Directory -Path $backupDirectory | Out-Null
+
     $TestsRun++
     $env:NEMO_RELAY_VERSION = '0.9.0'
     Invoke-Installer -Directory $InstallDir -CaptureProcessPath
     Assert-Success
     $pinnedVersion = (& (Join-Path $InstallDir 'nemo-relay.exe') --version | Out-String)
     Assert-Contains $pinnedVersion 'nemo-relay 0.9.0'
+    Assert-True (-not (Test-Path -LiteralPath $staleBackup)) 'reinstall left a stale backup'
+    Assert-True (Test-Path -LiteralPath $unrelatedBackup -PathType Leaf) 'reinstall removed an unrelated file'
+    Assert-True (Test-Path -LiteralPath $backupDirectory -PathType Container) 'reinstall removed a backup-shaped directory'
+    Remove-Item -LiteralPath $unrelatedBackup, $backupDirectory
     Assert-NoTemporaryFiles $InstallDir
+
+    $TestsRun++
+    $ActiveDir = Join-Path $TestRoot 'active-bin'
+    New-Item -ItemType Directory -Path $ActiveDir | Out-Null
+    $ActiveDestination = Join-Path $ActiveDir 'nemo-relay.exe'
+    Copy-Item -LiteralPath $env:ComSpec -Destination $ActiveDestination
+    $ActiveProcess = Start-Process -FilePath $ActiveDestination -ArgumentList @(
+        '/d', '/c', 'ping -n 601 127.0.0.1 >NUL'
+    ) -PassThru
+    try {
+        Start-Sleep -Milliseconds 500
+        Assert-True (-not $ActiveProcess.HasExited) 'test executable exited before reinstall'
+        Invoke-Installer -Arguments @('-InstallDir', $ActiveDir)
+        Assert-Success
+        Assert-True (-not $ActiveProcess.HasExited) 'reinstall stopped the running executable'
+        Assert-Contains $RunOutput 'Could not remove Relay backup'
+        $backups = @(Get-ChildItem -LiteralPath $ActiveDir -Force -File -Filter '.nemo-relay.backup.*')
+        Assert-True ($backups.Count -eq 1) 'in-use reinstall did not retain exactly one backup'
+        Assert-Contains (& $ActiveDestination --version | Out-String) 'nemo-relay 0.9.0'
+    }
+    finally {
+        if (-not $ActiveProcess.HasExited) {
+            & taskkill.exe /PID $ActiveProcess.Id /T /F | Out-Null
+            $ActiveProcess.WaitForExit()
+        }
+    }
+    $TestsRun++
+    Invoke-Installer -Arguments @('-InstallDir', $ActiveDir)
+    Assert-Success
+    Assert-NoTemporaryFiles $ActiveDir
 
     $TestsRun++
     $env:NEMO_RELAY_VERSION = '999.999.999'

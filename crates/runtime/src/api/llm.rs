@@ -54,7 +54,8 @@ use nemo_relay_types::codec::response::AnnotatedLlmResponse;
 use nemo_relay_types::codec::traits::{LlmCodec, LlmResponseCodec};
 
 pub use nemo_relay_types::api::llm::{
-    LLM_REQUEST_INTERCEPT_OUTCOME_SCHEMA, LlmAttributes, LlmRequest, LlmRequestInterceptOutcome,
+    ApplicationExecutionContext, LLM_REQUEST_INTERCEPT_OUTCOME_SCHEMA, LlmAttributes, LlmRequest,
+    LlmRequestInterceptOutcome,
 };
 
 const OBSERVABILITY_CREDENTIAL_HEADERS: [&str; 7] = [
@@ -242,6 +243,9 @@ pub struct LlmCallParams<'a> {
 #[derive(TypedBuilder)]
 #[builder(field_defaults(setter(strip_option(ignore_invalid, fallback_suffix = "_opt"))))]
 pub struct LlmCallExecuteParams {
+    /// Application data for this call. Only execution intercepts receive it.
+    #[builder(default)]
+    pub execution_context: Option<nemo_relay_types::api::llm::ApplicationExecutionContext>,
     /// Logical provider or model family name recorded on emitted events.
     #[builder(setter(into))]
     pub name: String,
@@ -280,6 +284,9 @@ pub struct LlmCallExecuteParams {
 #[derive(TypedBuilder)]
 #[builder(field_defaults(setter(strip_option(ignore_invalid, fallback_suffix = "_opt"))))]
 pub struct LlmStreamCallExecuteParams {
+    /// Application data for this call. Only execution intercepts receive it.
+    #[builder(default)]
+    pub execution_context: Option<nemo_relay_types::api::llm::ApplicationExecutionContext>,
     /// Logical provider or model family name recorded on emitted events.
     #[builder(setter(into))]
     pub name: String,
@@ -659,11 +666,12 @@ fn emit_llm_start(
     annotated_request: Option<Arc<AnnotatedLlmRequest>>,
     request_codec: Option<Arc<dyn LlmCodec>>,
 ) -> Result<()> {
-    let subscribers = {
+    let scope_subscribers = {
         let scope_stack = handle.captured_scope_stack();
         let scope_guard = scope_stack.read().expect("scope stack lock poisoned");
-        snapshot_event_subscribers(scope_guard.collect_scope_local_subscribers())?
+        scope_guard.collect_scope_local_subscribers()
     };
+    let subscribers = snapshot_event_subscribers(scope_subscribers)?;
     crate::api::runtime::subscriber_dispatcher::block_on_sanitizer_future(
         emit_llm_start_with_subscribers(
             handle,
@@ -1528,6 +1536,7 @@ struct ManagedLlmCompletion {
     response_codec: Option<Arc<dyn LlmResponseCodec>>,
     subscribers: Vec<EventSubscriberFn>,
     pending_publication: Option<PendingPublication>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ManagedLlmCompletion {
@@ -1536,6 +1545,7 @@ impl ManagedLlmCompletion {
         metadata: Option<Json>,
         response_codec: Option<Arc<dyn LlmResponseCodec>>,
         subscribers: &[EventSubscriberFn],
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Self {
         Self {
             handle: Some(handle.clone()),
@@ -1545,6 +1555,7 @@ impl ManagedLlmCompletion {
             pending_publication: (!subscribers.is_empty())
                 .then(register_pending_publication)
                 .flatten(),
+            cancelled,
         }
     }
 
@@ -1560,11 +1571,19 @@ impl Drop for ManagedLlmCompletion {
         let Some(handle) = self.handle.take() else {
             return;
         };
-        let metadata = metadata_with_otel_status(
-            self.metadata.take(),
-            "ERROR",
-            Some("LLM execution cancelled".into()),
-        );
+        let cancelled = self
+            .cancelled
+            .as_ref()
+            .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        let metadata = if cancelled {
+            metadata_with_otel_status(self.metadata.take(), "UNSET", None)
+        } else {
+            metadata_with_otel_status(
+                self.metadata.take(),
+                "ERROR",
+                Some("LLM execution cancelled".into()),
+            )
+        };
         let scope_stack = handle.captured_scope_stack().clone();
         let scope_locals = scope_stack.read().ok().map(|scope_guard| {
             scope_guard.snapshot_scope_local_registries(|registries| {
@@ -1694,7 +1713,16 @@ impl Drop for ManagedLlmCompletion {
 /// Response codecs enrich observability output only and do not change the
 /// value returned to the caller.
 pub async fn llm_call_execute(params: LlmCallExecuteParams) -> Result<Json> {
+    llm_call_execute_with_cancellation(params, None).await
+}
+
+/// Runs [`llm_call_execute`], recording a dropped call as `UNSET` once `cancelled` is set.
+async fn llm_call_execute_with_cancellation(
+    params: LlmCallExecuteParams,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Json> {
     let LlmCallExecuteParams {
+        execution_context: application_context,
         name,
         request,
         func,
@@ -1707,6 +1735,11 @@ pub async fn llm_call_execute(params: LlmCallExecuteParams) -> Result<Json> {
         response_codec,
         execution_options,
     } = params;
+    if let Some(context) = &application_context {
+        context
+            .validate()
+            .map_err(|error| FlowError::InvalidArgument(error.to_string()))?;
+    }
     ensure_runtime_owner()?;
     if execution_options.conditional_execution {
         let (entries, subscribers, parent_uuid, guardrail_metadata) = {
@@ -1792,11 +1825,12 @@ pub async fn llm_call_execute(params: LlmCallExecuteParams) -> Result<Json> {
             .build(),
     )?;
     handle.optimization_recorder = optimization_recorder;
-    let lifecycle_subscribers = {
+    let scope_subscribers = {
         let scope_stack = handle.captured_scope_stack();
         let scope_guard = scope_stack.read().expect("scope stack lock poisoned");
-        snapshot_event_subscribers(scope_guard.collect_scope_local_subscribers())?
+        scope_guard.collect_scope_local_subscribers()
     };
+    let lifecycle_subscribers = snapshot_event_subscribers(scope_subscribers)?;
     let observability_request = intercepted_request.clone();
     let active_trace_context =
         inject_traceparent(&mut intercepted_request, handle.uuid, handle.parent_uuid)?;
@@ -1818,11 +1852,13 @@ pub async fn llm_call_execute(params: LlmCallExecuteParams) -> Result<Json> {
         metadata.clone(),
         response_codec.clone(),
         &lifecycle_subscribers,
+        cancelled,
     );
     let execution_name = name.clone();
     let event_uuid = handle.uuid;
     let execution_context =
-        LlmExecutionContext::for_non_streaming(request_codec, response_codec.clone());
+        LlmExecutionContext::for_non_streaming(request_codec, response_codec.clone())
+            .with_execution_context(application_context);
     let execution = with_active_event_trace_context(
         event_uuid,
         Some(active_trace_context),
@@ -1945,6 +1981,14 @@ pub mod gateway {
     /// Internal callback for saving gateway response state before sanitization.
     pub type ResponseCompletionFn = crate::api::runtime::callbacks::LlmStreamResponseCompletionFn;
 
+    /// Run a buffered gateway call, recording a dropped call as `UNSET` once `cancelled` is set.
+    pub async fn execute_buffered(
+        params: LlmCallExecuteParams,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Json> {
+        super::llm_call_execute_with_cancellation(params, Some(cancelled)).await
+    }
+
     /// Run a gateway stream and save response state before sanitization.
     pub async fn execute(
         params: LlmStreamCallExecuteParams,
@@ -1959,6 +2003,7 @@ async fn llm_stream_call_execute_inner(
     response_completion: Option<crate::api::runtime::callbacks::LlmStreamResponseCompletionFn>,
 ) -> Result<LlmJsonStream> {
     let LlmStreamCallExecuteParams {
+        execution_context: application_context,
         name,
         request,
         func,
@@ -1974,6 +2019,11 @@ async fn llm_stream_call_execute_inner(
         response_codec,
         execution_options,
     } = params;
+    if let Some(context) = &application_context {
+        context
+            .validate()
+            .map_err(|error| FlowError::InvalidArgument(error.to_string()))?;
+    }
     ensure_runtime_owner()?;
     if execution_options.conditional_execution {
         let (entries, subscribers, parent_uuid, guardrail_metadata) = {
@@ -2059,11 +2109,12 @@ async fn llm_stream_call_execute_inner(
             .build(),
     )?;
     handle.optimization_recorder = optimization_recorder;
-    let lifecycle_subscribers = {
+    let scope_subscribers = {
         let scope_stack = handle.captured_scope_stack();
         let scope_guard = scope_stack.read().expect("scope stack lock poisoned");
-        snapshot_event_subscribers(scope_guard.collect_scope_local_subscribers())?
+        scope_guard.collect_scope_local_subscribers()
     };
+    let lifecycle_subscribers = snapshot_event_subscribers(scope_subscribers)?;
     let observability_request = intercepted_request.clone();
     let active_trace_context =
         inject_traceparent(&mut intercepted_request, handle.uuid, handle.parent_uuid)?;
@@ -2085,11 +2136,13 @@ async fn llm_stream_call_execute_inner(
         metadata.clone(),
         response_codec.clone(),
         &lifecycle_subscribers,
+        None,
     );
     let execution_name = name.clone();
     let event_uuid = handle.uuid;
     let stream_started_at = Instant::now();
-    let execution_context = LlmExecutionContext::for_streaming(request_codec);
+    let execution_context = LlmExecutionContext::for_streaming(request_codec)
+        .with_execution_context(application_context);
     let execution = with_active_event_trace_context(
         event_uuid,
         Some(active_trace_context),

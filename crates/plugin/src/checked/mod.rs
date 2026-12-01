@@ -176,6 +176,73 @@ struct Callback {
     stream: Option<Arc<Streaming>>,
 }
 
+type ContextToolFn = dyn Fn(ToolExecutionContext, ToolNext) -> BoxFuture<'static, Result<ToolExecutionInterceptOutcome>>
+    + Send
+    + Sync;
+
+/// Adapt the concrete native execution context through the normal callback lane.
+fn tool_execution_callback(callback: Arc<ContextToolFn>) -> Arc<Unary> {
+    Arc::new(move |invocation, next| {
+        let callback = callback.clone();
+        Box::pin(async move {
+            if invocation.surface != a::Surface::ToolExecutionIntercept {
+                return Err("invalid native tool execution surface".into());
+            }
+            let execution_context = invocation
+                .execution_context
+                .map(|context| {
+                    let value = abi::Json::Object(
+                        context
+                            .data
+                            .into_iter()
+                            .map(|fields| abi::Field {
+                                key: "data".into(),
+                                value: abi::Json::Object(fields),
+                            })
+                            .collect(),
+                    );
+                    validate_context_depth(&value)?;
+                    let value = from_abi(value)
+                        .map_err(|_| "invalid application execution context".to_owned())?;
+                    crate::ApplicationExecutionContext::try_from(value)
+                        .map_err(|_| "invalid application execution context".to_owned())
+                })
+                .transpose()?;
+            let value = callback(
+                ToolExecutionContext {
+                    tool_name: invocation.name,
+                    args: from_abi(invocation.value)?,
+                    tool_call_id: invocation.tool_call_id,
+                    execution_context,
+                },
+                ToolNext(Arc::new(next.ok_or("missing tool continuation")?)),
+            )
+            .await?;
+            Ok(UserResult::Tool(value))
+        })
+    })
+}
+
+/// Bound direct ABI input before recursive JSON conversion and author code.
+fn validate_context_depth(value: &abi::Json) -> Result<()> {
+    let mut pending = vec![(value, 1_usize)];
+    while let Some((value, depth)) = pending.pop() {
+        match value {
+            abi::Json::Array(values) if depth <= 64 => {
+                pending.extend(values.iter().map(|value| (value, depth + 1)))
+            }
+            abi::Json::Object(fields) if depth <= 64 => {
+                pending.extend(fields.iter().map(|field| (&field.value, depth + 1)))
+            }
+            abi::Json::Array(_) | abi::Json::Object(_) => {
+                return Err("invalid application execution context".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // The host lease stays on this poll's thread. Only the scope capability and
 // suspended future move between polling threads.
 fn scoped<F: Future>(scope: a::ScopeBox, future: F) -> ScopedFuture<F> {
@@ -392,7 +459,11 @@ struct StreamState {
 }
 impl StreamState {
     /// Cancel stream pulls and close retained sources under the invocation scope, preserving failed cleanup for retry.
-    fn close(self: &Arc<Self>, executor: &ComponentExecutor) -> CloseFuture {
+    ///
+    /// A first close reports a source cleanup the plugin already started, even a
+    /// failed one, instead of closing that source again. A retried close, or
+    /// `retry` at shutdown, retries failed source cleanup.
+    fn close(self: &Arc<Self>, executor: &ComponentExecutor, retry: bool) -> CloseFuture {
         self.cancelled.cancel();
         let pulls = std::mem::take(&mut *self.pulls.lock().unwrap_or_else(|e| e.into_inner()));
         for pull in pulls {
@@ -404,6 +475,7 @@ impl StreamState {
         {
             return future.clone();
         }
+        let retry = retry || closing.is_some();
         let state = self.clone();
         // Cleanup still runs after revocation. Bind scope on each poll while
         // authority is available, including polls of a raw stream's close future.
@@ -420,7 +492,12 @@ impl StreamState {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             for source in sources {
-                if let Err(error) = source.close().await {
+                let cleanup = if retry {
+                    source.close()
+                } else {
+                    source.cleanup()
+                };
+                if let Err(error) = cleanup.await {
                     return a::Result::Err(failure(error));
                 }
             }
@@ -471,13 +548,13 @@ impl a::Stream for OutputStream {
         future
     }
     fn close(&mut self) -> FfiFuture<a::Result<()>> {
-        let future = self.state.close(&self.executor);
+        let future = self.state.close(&self.executor, false);
         future.into_ffi()
     }
 }
 impl Drop for OutputStream {
     fn drop(&mut self) {
-        drop(self.state.close(&self.executor));
+        drop(self.state.close(&self.executor, false));
     }
 }
 struct Owner {
@@ -496,7 +573,7 @@ impl a::Component for Owner {
             let streams = registry.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let closing = streams
                 .into_iter()
-                .map(|state| state.close(&executor))
+                .map(|state| state.close(&executor, true))
                 .collect::<Vec<_>>();
             for future in closing {
                 if let Err(error) = future.await {
@@ -908,29 +985,18 @@ impl PluginContext<'_> {
         F: Fn(ToolExecutionContext, ToolNext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<ToolExecutionInterceptOutcome>> + Send + 'static,
     {
-        let callback = Arc::new(callback);
+        let callback = Arc::new(move |context, next| {
+            Box::pin(callback(context, next)) as BoxFuture<'static, _>
+        });
         self.unary(
             name,
             a::Surface::ToolExecutionIntercept,
             priority,
             false,
-            Arc::new(move |i, _next| {
-                let callback = callback.clone();
-                Box::pin(async move {
-                    let value = callback(
-                        ToolExecutionContext {
-                            tool_name: i.name.to_string(),
-                            args: from_abi(i.value)?,
-                            tool_call_id: i.tool_call_id.map(|v| v.to_string()),
-                        },
-                        ToolNext(Arc::new(_next.ok_or("missing tool continuation")?)),
-                    )
-                    .await?;
-                    Ok(UserResult::Tool(value))
-                })
-            }),
+            tool_execution_callback(callback),
         )
     }
+
     /// Register an async guardrail that allows or blocks an LLM call.
     pub fn register_llm_conditional_execution_guardrail<F, Fut>(
         &mut self,
@@ -1088,7 +1154,8 @@ impl PluginContext<'_> {
                         LlmExecutionContext::new(
                             i.context.request_codec,
                             i.context.response_codec,
-                        )?,
+                        )?
+                        .with_execution_context(i.context.execution_context)?,
                         LlmNext(Arc::new(_next.ok_or("missing LLM continuation")?)),
                     )
                     .await?;
@@ -1137,7 +1204,8 @@ impl PluginContext<'_> {
                             LlmExecutionContext::new(
                                 i.context.request_codec,
                                 i.context.response_codec,
-                            )?,
+                            )?
+                            .with_execution_context(i.context.execution_context)?,
                             LlmStreamNext {
                                 next: Arc::new(next),
                                 sources: sources.clone(),
@@ -1189,13 +1257,43 @@ pub struct LlmStreamNext {
 impl LlmStreamNext {
     /// Open a component-owned downstream LLM stream for the supplied request.
     pub async fn call(&self, request: LlmRequest) -> Result<LlmJsonAsyncStream> {
+        Ok(Box::pin(self.open(request).await?))
+    }
+    /// Open a downstream LLM stream whose cleanup result the caller can await.
+    ///
+    /// Use this instead of [`Self::call`] when a result must not be used after
+    /// the downstream stream fails to close, such as a response cache.
+    pub async fn open(&self, request: LlmRequest) -> Result<LlmInputStream> {
         let stream = local(self.next.open_stream(encode(request)?).await)?;
         let source = SourceStream::new(stream, &self.executor, self.scope.clone(), &self.sources);
-        Ok(Box::pin(InputStream {
+        Ok(LlmInputStream(InputStream {
             source,
             pending: None,
             terminal: false,
         }))
+    }
+}
+/// Downstream LLM stream that reports whether its cleanup succeeded.
+///
+/// The stream closes its downstream source when it ends or is dropped, as
+/// [`LlmStreamNext::call`] streams do. [`Self::close`] waits for that cleanup.
+pub struct LlmInputStream(InputStream);
+impl Stream for LlmInputStream {
+    type Item = Result<Json>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.0).poll_next(cx)
+    }
+}
+impl LlmInputStream {
+    /// Close the downstream stream, or wait for the close that its end started,
+    /// and return the cleanup result.
+    ///
+    /// A failed cleanup is reported again on later calls rather than retried;
+    /// component shutdown retries it.
+    pub async fn close(&mut self) -> Result<()> {
+        self.0.pending.take();
+        self.0.terminal = true;
+        self.0.source.cleanup().await
     }
 }
 type SourceClose = Shared<BoxFuture<'static, Result<()>>>;
@@ -1232,6 +1330,13 @@ impl SourceStream {
             .unwrap_or_else(|e| e.into_inner())
             .push(source.clone());
         source
+    }
+    /// The cleanup already started for this source, or a new one.
+    fn cleanup(self: &Arc<Self>) -> SourceClose {
+        if let Some(future) = &self.state.lock().unwrap_or_else(|e| e.into_inner()).closing {
+            return future.clone();
+        }
+        self.close()
     }
     /// Share source-stream cleanup and release the foreign source only after close succeeds.
     fn close(self: &Arc<Self>) -> SourceClose {
@@ -1312,12 +1417,12 @@ impl Stream for InputStream {
             Ok(Option::Some(v)) => Poll::Ready(Some(from_abi(v))),
             Ok(Option::None) => {
                 self.terminal = true;
-                drop(self.source.close());
+                drop(self.source.cleanup());
                 Poll::Ready(None)
             }
             Err(e) => {
                 self.terminal = true;
-                drop(self.source.close());
+                drop(self.source.cleanup());
                 Poll::Ready(Some(Err(e)))
             }
         }
@@ -1326,7 +1431,7 @@ impl Stream for InputStream {
 impl Drop for InputStream {
     fn drop(&mut self) {
         self.pending.take();
-        drop(self.source.close());
+        drop(self.source.cleanup());
     }
 }
 

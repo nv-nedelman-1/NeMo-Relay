@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
@@ -14,7 +15,7 @@ use chrono::{DateTime, Utc};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value as Json;
+use serde_json::Value;
 
 use nemo_relay_adaptive::acg::{
     AgentIdentity, CacheRequestFacts, CacheTelemetryEvent, CacheTelemetryProvider,
@@ -71,6 +72,7 @@ use nemo_relay_runtime::api::subscriber as core_subscriber_api;
 use nemo_relay_runtime::api::tool as core_tool_api;
 use nemo_relay_runtime::api::tool::ToolAttributes;
 use nemo_relay_runtime::shared_runtime::initialize_shared_runtime_binding;
+use nemo_relay_types::api::tool::ApplicationExecutionContext;
 use nemo_relay_types::codec::request::AnnotatedLlmRequest;
 use nemo_relay_types::codec::response::Usage;
 use nemo_relay_types::error::{FlowError, Result as FlowResult};
@@ -80,11 +82,12 @@ use crate::callback_factory::{self, CallbackScope, Wrapper};
 use crate::convert::{
     BoxFuture, Callback, JAVASCRIPT_MAX_SAFE_INTEGER, JsArg, JsArgs2,
     clear_last_callback_error as clear_recorded_callback_error, closure_function, detach,
-    get_last_callback_error as get_recorded_callback_error, js_value, lock, opt_json, parse_json,
-    parse_timestamp_micros, record_callback_error, settled,
+    execution_context_json, get_last_callback_error as get_recorded_callback_error, js_value, lock,
+    opt_json, parse_json, parse_timestamp_micros, record_callback_error, settled,
 };
 use crate::environment::spawn_promise;
 use crate::error::{Error, Result};
+use crate::json::Json;
 use crate::promise_call::{Invocation, PromiseAwareFn, PublicationContext};
 use crate::stream::LlmStream;
 use crate::types::{
@@ -147,9 +150,9 @@ pub fn log(
     target: Option<String>,
     #[napi(ts_arg_type = "TFields | null")] fields: Option<Json>,
 ) -> Result<()> {
-    let fields = match fields {
+    let fields = match fields.map(Value::from) {
         None => serde_json::Map::new(),
-        Some(Json::Object(fields)) => fields,
+        Some(Value::Object(fields)) => fields,
         Some(_) => return Err(Error::invalid_argument("log fields must be an object")),
     };
     let target = target.unwrap_or_default();
@@ -442,9 +445,10 @@ node_metrics! {
     }
 }
 
-fn effective_scope(env: &Env) -> Result<CallbackScope> {
-    Ok(
-        callback_factory::callback_scope(env)?.unwrap_or_else(|| CallbackScope {
+fn effective_scope(env: &Env) -> Result<Cow<'_, CallbackScope>> {
+    Ok(match callback_factory::callback_scope(env)? {
+        Some(scope) => Cow::Borrowed(scope),
+        None => Cow::Owned(CallbackScope {
             scope_stack: current_scope_stack_handle(),
             publication_buffer: None,
             propagation: None,
@@ -452,7 +456,7 @@ fn effective_scope(env: &Env) -> Result<CallbackScope> {
             publication_context_id: None,
             publication_context_captured: false,
         }),
-    )
+    })
 }
 
 fn with_callback_scope<CallbackResult>(
@@ -468,7 +472,8 @@ fn with_callback_scope<CallbackResult>(
 }
 
 fn with_effective_scope_stack<T>(env: &Env, callback: impl FnOnce() -> T) -> Result<T> {
-    Ok(with_callback_scope(&effective_scope(env)?, callback))
+    let scope = effective_scope(env)?;
+    Ok(with_callback_scope(&scope, callback))
 }
 
 fn parse_uuid(value: &str, what: &str) -> Result<uuid::Uuid> {
@@ -494,7 +499,7 @@ impl CallContext {
         };
         Ok(Self {
             publication_context_id,
-            scope,
+            scope: scope.into_owned(),
         })
     }
 
@@ -557,17 +562,17 @@ fn initialize_node_environment(env: Env) -> napi::Result<()> {
 }
 
 fn parse_string_map(value: Option<Json>, field_name: &str) -> Result<HashMap<String, String>> {
-    let Some(value) = value else {
+    let Some(value) = value.map(Value::from) else {
         return Ok(HashMap::new());
     };
-    let Json::Object(map) = value else {
+    let Value::Object(map) = value else {
         return Err(Error::invalid_argument(format!(
             "{field_name} must be an object of string values",
         )));
     };
     let mut out = HashMap::with_capacity(map.len());
     for (key, value) in map {
-        let Json::String(value) = value else {
+        let Value::String(value) = value else {
             return Err(Error::invalid_argument(format!(
                 "{field_name} must be an object of string values",
             )));
@@ -577,19 +582,19 @@ fn parse_string_map(value: Option<Json>, field_name: &str) -> Result<HashMap<Str
     Ok(out)
 }
 
-fn otel_status_metadata(status_code: &'static str, status_message: Option<String>) -> Json {
+fn otel_status_metadata(status_code: &'static str, status_message: Option<String>) -> Value {
     let mut metadata = serde_json::Map::new();
     metadata.insert(
         "otel.status_code".to_string(),
-        Json::String(status_code.to_string()),
+        Value::String(status_code.to_string()),
     );
     if let Some(status_message) = status_message {
         metadata.insert(
             "otel.status_description".to_string(),
-            Json::String(status_message),
+            Value::String(status_message),
         );
     }
-    Json::Object(metadata)
+    Value::Object(metadata)
 }
 
 fn parse_otel_type(value: &str) -> Result<nemo_relay_observability::OpenTelemetryType> {
@@ -614,14 +619,14 @@ fn parse_otel_transport(value: &str) -> Result<nemo_relay_observability::otel::O
 }
 
 fn parse_mark_projection(value: String) -> Result<nemo_relay_observability::MarkProjection> {
-    serde_json::from_value(Json::String(value))
+    serde_json::from_value(Value::String(value))
         .map_err(|error| Error::invalid_argument(error.to_string()))
 }
 
 fn parse_attribute_mappings(
     value: Json,
 ) -> Result<Vec<nemo_relay_observability::OtlpAttributeMapping>> {
-    let mappings: Vec<_> = serde_json::from_value(value)
+    let mappings: Vec<_> = serde_json::from_value(value.0)
         .map_err(|error| Error::invalid_argument(format!("attributeMappings: {error}")))?;
     nemo_relay_observability::validate_attribute_mappings(&mappings)
         .map_err(Error::invalid_argument)?;
@@ -806,8 +811,8 @@ fn build_otel_metric_config(
 
 fn exporter_runtime_diagnostics_json(
     diagnostics: nemo_relay_observability::ExporterRuntimeDiagnostics,
-) -> Json {
-    Json::Array(
+) -> Value {
+    Value::Array(
         diagnostics
             .entries()
             .iter()
@@ -815,7 +820,7 @@ fn exporter_runtime_diagnostics_json(
                 serde_json::json!({
                     "code": diagnostic.code,
                     "message": diagnostic.message,
-                    "count": diagnostic.count,
+                    "count": diagnostic.count.min(JAVASCRIPT_MAX_SAFE_INTEGER),
                 })
             })
             .collect(),
@@ -896,7 +901,7 @@ pub(crate) fn llm_stream_from_rust_stream(
 }
 
 struct ScopedJsonCall {
-    value: Json,
+    value: Value,
     scope: CallbackScope,
 }
 
@@ -911,7 +916,7 @@ impl callable::JsCall for ScopedJsonCall {
     }
 }
 
-fn serialize_llm_request(request: &LlmRequest) -> FlowResult<Json> {
+fn serialize_llm_request(request: &LlmRequest) -> FlowResult<Value> {
     serde_json::to_value(request)
         .map_err(|error| FlowError::Internal(format!("failed to serialize LlmRequest: {error}")))
 }
@@ -922,10 +927,10 @@ fn scoped_fn<A: Send + 'static, R: Send + 'static>(
     env: &Env,
     func: &Function<JsArg, JsArg>,
     error_prefix: &'static str,
-    encode: fn(A) -> FlowResult<Json>,
-    decode: fn(Json) -> FlowResult<R>,
+    encode: fn(A) -> FlowResult<Value>,
+    decode: fn(Value) -> FlowResult<R>,
 ) -> napi::Result<ScopedFn<A, R>> {
-    let func: Function<JsArg, JsArg> = callback_factory::wrap(env, Wrapper::Execution, func)?;
+    let func: Function<JsArg, JsArg> = callback_factory::wrap(env, Wrapper::Sync, func)?;
     let scoped: Function<JsArgs2, JsArg> = callback_factory::wrap(env, Wrapper::Scoped, &func)?;
     let func: Arc<callable::AsyncReplyTsfn<ScopedJsonCall>> =
         Arc::new(callable::reply_tsfn(env, &scoped, error_prefix)?);
@@ -1071,7 +1076,7 @@ fn build_plugin_context<'env>(
 }
 
 struct NodePluginRegisterCall {
-    plugin_config: Json,
+    plugin_config: Value,
     namespace_prefix: String,
     registrations: PluginRegistrations,
 }
@@ -1106,7 +1111,7 @@ impl callable::JsCall for ConditionalGateCall {
     }
 }
 
-fn decode_conditional_gate_result(value: FlowResult<Json>) -> Result<Option<String>> {
+fn decode_conditional_gate_result(value: FlowResult<Value>) -> Result<Option<String>> {
     serde_json::from_value(value?).map_err(|_| {
         Error::invalid_argument("conditional middleware guardrail must return a string or null")
     })
@@ -1118,7 +1123,7 @@ fn node_conditional_middleware_guardrail(
 ) -> napi::Result<ConditionalMiddlewareGuardrailFn> {
     let callback = callable::SyncJsCallback::new(
         env,
-        callback_factory::wrap::<JsArgs2, JsArg>(env, Wrapper::ConditionalGate, guardrail)?,
+        callback_factory::wrap::<JsArgs2, JsArg>(env, Wrapper::Sync, guardrail)?,
         CONDITIONAL_GATE_PREFIX,
         Some(CONDITIONAL_GATE_CALLBACK_TIMEOUT),
     )?;
@@ -1176,7 +1181,7 @@ const PLUGIN_REGISTER_PREFIX: &str = "JS plugin register callback failed";
 
 struct NodePlugin {
     plugin_kind: String,
-    validate: Option<callable::SyncJsCallback<Json>>,
+    validate: Option<callable::SyncJsCallback<Value>>,
     register: callable::AsyncReplyTsfn<NodePluginRegisterCall>,
 }
 
@@ -1201,8 +1206,8 @@ impl Plugin for NodePlugin {
                 message,
             }]
         };
-        match validate.call(Json::Object(plugin_config.clone())) {
-            Ok(Json::Null) => vec![],
+        match validate.call(Value::Object(plugin_config.clone())) {
+            Ok(Value::Null) => vec![],
             Ok(value) => {
                 serde_json::from_value::<Vec<ConfigDiagnostic>>(value).unwrap_or_else(|error| {
                     failed(format!(
@@ -1224,7 +1229,7 @@ impl Plugin for NodePlugin {
         Box::pin(async move {
             let registrations = Arc::new(StdMutex::new(Vec::<PluginRegistration>::new()));
             let payload = NodePluginRegisterCall {
-                plugin_config: Json::Object(plugin_config),
+                plugin_config: Value::Object(plugin_config),
                 namespace_prefix,
                 registrations: registrations.clone(),
             };
@@ -1453,7 +1458,7 @@ pub fn fork_scope_stack(env: Env) -> Result<ScopeStack> {
             "cannot fork scope stack without an active Relay context",
         ));
     }
-    let mut scope = effective_scope(&env)?;
+    let mut scope = effective_scope(&env)?.into_owned();
     let context = with_callback_scope(&scope, MiddlewareContinuationContext::capture)
         .isolated_with_scope_stack(&scope.scope_stack)
         .map_err(Error::from)?;
@@ -1493,6 +1498,7 @@ pub fn with_scope_stack<'env>(
             scope_stack: stack.inner.clone(),
             publication_buffer: effective_scope(env)?
                 .publication_buffer
+                .clone()
                 .or_else(|| stack.publication_buffer.clone()),
             propagation: None,
             execution_context: None,
@@ -1542,6 +1548,7 @@ pub fn set_thread_scope_stack(env: Env, stack: &ScopeStack) -> Result<()> {
             scope_stack: stack.inner.clone(),
             publication_buffer: effective_scope(&env)?
                 .publication_buffer
+                .clone()
                 .or_else(|| stack.publication_buffer.clone()),
             propagation: None,
             execution_context: None,
@@ -1618,7 +1625,7 @@ pub fn test_closed_collector_callback(
     let LlmCollector::Async(mut wrapped) = callable::wrap_js_collector_fn(callback) else {
         return Err(Error::generic_failure("JS collectors are asynchronous"));
     };
-    settled_now(wrapped(chunk))?.map_err(Error::from)
+    settled_now(wrapped(chunk.0))?.map_err(Error::from)
 }
 
 /// Internal test helper: invoke a closed JS finalizer wrapper and return the fallback value.
@@ -1634,7 +1641,7 @@ pub fn test_closed_finalizer_callback(
     else {
         return Err(Error::generic_failure("JS finalizers are asynchronous"));
     };
-    Ok(settled_now(wrapped())?.unwrap_or(Json::Null))
+    Ok(Json(settled_now(wrapped())?.unwrap_or(Value::Null)))
 }
 
 /// Internal test helper: exercise PromiseAwareFn queue and conversion failures.
@@ -1664,7 +1671,7 @@ pub fn test_closed_promise_aware_call<'env>(
                     ))
                 })
             } else {
-                Invocation::single(Json::Null)
+                Invocation::single(Value::Null)
             };
             promise_aware.call(invocation).await.map_err(Error::from)
         },
@@ -1955,7 +1962,7 @@ pub fn tool_call(
         core_tool_api::tool_call(
             core_tool_api::ToolCallParams::builder()
                 .name(name.as_str())
-                .args(args)
+                .args(args.0)
                 .parent_opt(handle.map(|h| &h.inner))
                 .attributes(attrs)
                 .data_opt(opt_json(data))
@@ -2018,7 +2025,10 @@ pub fn tool_call_end(
 /// It does not emit a Start/End pair. The call returns `GuardrailRejected`.
 /// Sanitizers change event data. They do not change the result returned to the caller.
 /// An optional `toolCallId` is recorded in both lifecycle events.
-/// Use the last `executionOptions` argument to choose which stages run for this call.
+/// Use `executionOptions` to choose which stages run for this call.
+/// Optional `executionContext` is a host-supplied JSON object (at most 16 KiB)
+/// exposed only to execution intercepts. It is not arguments or event metadata,
+/// grants no authorization, and is not inherited by nested calls.
 #[allow(clippy::too_many_arguments)]
 #[napi(
     ts_generic_types = "TArgs extends JsonCompatible<TArgs>, TResult extends ToolExecutionResultCompatible<TResult>, TData extends JsonCompatible<TData> = Json, TMetadata extends JsonCompatible<TMetadata> = Json",
@@ -2036,7 +2046,11 @@ pub fn tool_call_execute<'env>(
     #[napi(ts_arg_type = "TMetadata | null")] metadata: Option<Json>,
     tool_call_id: Option<String>,
     execution_options: Option<ExecutionOptions>,
+    #[napi(ts_arg_type = "ApplicationExecutionContext | null")] execution_context: Option<
+        Unknown<'env>,
+    >,
 ) -> Result<PromiseRaw<'env, ToolExecutionResult>> {
+    let execution_context = execution_context_json(execution_context)?;
     let func = scoped_fn(
         env,
         &func,
@@ -2055,6 +2069,7 @@ pub fn tool_call_execute<'env>(
         metadata,
         tool_call_id,
         execution_options,
+        execution_context,
     )
 }
 
@@ -2070,6 +2085,7 @@ fn execute_tool_call<'env>(
     metadata: Option<Json>,
     tool_call_id: Option<String>,
     execution_options: Option<ExecutionOptions>,
+    execution_context: Option<ApplicationExecutionContext>,
 ) -> Result<PromiseRaw<'env, ToolExecutionResult>> {
     let execution_options = execution_options.map(Into::into).unwrap_or_default();
     let attrs = ToolAttributes::from_bits_truncate(attributes.unwrap_or(0));
@@ -2081,7 +2097,7 @@ fn execute_tool_call<'env>(
             core_tool_api::tool_call_execute(
                 core_tool_api::ToolCallExecuteParams::builder()
                     .name(name)
-                    .args(args)
+                    .args(args.0)
                     .func(func)
                     .execution_options(execution_options)
                     .parent(parent)
@@ -2089,6 +2105,7 @@ fn execute_tool_call<'env>(
                     .data_opt(opt_json(data))
                     .metadata_opt(opt_json(metadata))
                     .tool_call_id_opt(tool_call_id)
+                    .execution_context_opt(execution_context)
                     .build(),
             )
             .await
@@ -2103,7 +2120,10 @@ fn execute_tool_call<'env>(
 ///
 /// Runs the same lifecycle as `toolCallExecute`. An optional `toolCallId` is
 /// recorded in both lifecycle events.
-/// Use the last `executionOptions` argument to choose which stages run for this call.
+/// Use `executionOptions` to choose which stages run for this call.
+/// Optional `executionContext` is a host-supplied JSON object (at most 16 KiB)
+/// exposed only to execution intercepts. It is not arguments or event metadata,
+/// grants no authorization, and is not inherited by nested calls.
 #[allow(clippy::too_many_arguments)]
 #[napi(
     ts_generic_types = "TArgs extends JsonCompatible<TArgs>, TResult extends ToolExecutionResultCompatible<TResult>, TData extends JsonCompatible<TData> = Json, TMetadata extends JsonCompatible<TMetadata> = Json",
@@ -2122,7 +2142,11 @@ pub fn tool_call_execute_async<'env>(
     #[napi(ts_arg_type = "TMetadata | null")] metadata: Option<Json>,
     tool_call_id: Option<String>,
     execution_options: Option<ExecutionOptions>,
+    #[napi(ts_arg_type = "ApplicationExecutionContext | null")] execution_context: Option<
+        Unknown<'env>,
+    >,
 ) -> Result<PromiseRaw<'env, ToolExecutionResult>> {
+    let execution_context = execution_context_json(execution_context)?;
     let pa_fn = Arc::new(PromiseAwareFn::new(env, &func)?);
     let func: ToolExecutionNextFn = Arc::new(move |args| {
         let pa_fn = pa_fn.clone();
@@ -2142,6 +2166,7 @@ pub fn tool_call_execute_async<'env>(
         metadata,
         tool_call_id,
         execution_options,
+        execution_context,
     )
 }
 
@@ -2185,7 +2210,7 @@ pub fn llm_call(
 ) -> Result<LlmHandle> {
     let attrs = LlmAttributes::from_bits_truncate(attributes.unwrap_or(0));
     let timestamp = parse_timestamp_micros(timestamp)?;
-    let llm_request: LlmRequest = parse_json(request, "LlmRequest")?;
+    let llm_request: LlmRequest = parse_json(request.0, "LlmRequest")?;
     let codec = node_llm_codec(&env, codec_decode.as_deref(), codec_encode.as_deref())?;
     let params = core_llm_api::LlmCallParams::builder()
         .name(&name)
@@ -2228,7 +2253,7 @@ pub fn llm_call_end(
         core_llm_api::llm_call_end(
             core_llm_api::LlmCallEndParams::builder()
                 .handle(&handle.inner)
-                .response(response)
+                .response(response.0)
                 .data_opt(opt_json(data))
                 .metadata_opt(opt_json(metadata))
                 .timestamp_opt(timestamp)
@@ -2253,7 +2278,9 @@ pub fn llm_call_end(
 /// Sanitizers change event data. They do not change the result returned to the caller.
 /// Pass a JSON object with `headers` and `content` fields in `request`.
 /// Supply `codecDecode` and `codecEncode` together or omit both.
-/// Use the last `executionOptions` argument to choose which stages run for this call.
+/// Use `executionOptions` to choose which stages run for this call.
+/// Optional `executionContext` passes application data to execution intercepts
+/// for this call. The data stays separate from provider input and event metadata.
 #[allow(clippy::too_many_arguments)]
 #[napi(
     ts_generic_types = "TRequest extends LlmRequestCompatible<TRequest>, TResponse extends JsonCompatible<TResponse>, TData extends JsonCompatible<TData> = Json, TMetadata extends JsonCompatible<TMetadata> = Json, TAnnotated extends JsonCompatible<TAnnotated> = Json, TEncoded extends LlmRequestCompatible<TEncoded> = LlmRequestShape, TDecodedResponse extends JsonCompatible<TDecodedResponse> = Json",
@@ -2279,8 +2306,13 @@ pub fn llm_call_execute<'env>(
         Callback,
     >,
     execution_options: Option<ExecutionOptions>,
+    #[napi(ts_arg_type = "LlmApplicationExecutionContext | null")] execution_context: Option<
+        Unknown<'env>,
+    >,
 ) -> Result<PromiseRaw<'env, Json>> {
-    let request: LlmRequest = parse_json(request, "LlmRequest")?;
+    let execution_context =
+        crate::llm_application_context::execution_context_json(execution_context)?;
+    let request: LlmRequest = parse_json(request.0, "LlmRequest")?;
     let func = scoped_fn(
         env,
         &func,
@@ -2302,6 +2334,7 @@ pub fn llm_call_execute<'env>(
         codec_encode,
         response_codec_decode,
         execution_options,
+        execution_context,
     )
 }
 
@@ -2320,6 +2353,7 @@ fn execute_llm_call<'env>(
     codec_encode: Option<Callback>,
     response_codec_decode: Option<Callback>,
     execution_options: Option<ExecutionOptions>,
+    execution_context: Option<nemo_relay_types::api::llm::ApplicationExecutionContext>,
 ) -> Result<PromiseRaw<'env, Json>> {
     let execution_options = execution_options.map(Into::into).unwrap_or_default();
     let attrs = LlmAttributes::from_bits_truncate(attributes.unwrap_or(0));
@@ -2335,6 +2369,7 @@ fn execute_llm_call<'env>(
                 .request(request)
                 .func(func)
                 .execution_options(execution_options)
+                .execution_context_opt(execution_context)
                 .parent(parent)
                 .attributes(attrs)
                 .data_opt(opt_json(data))
@@ -2355,7 +2390,9 @@ fn execute_llm_call<'env>(
 ///
 /// Runs the same lifecycle as `llmCallExecute`. Supply `codecDecode` and `codecEncode`
 /// together or omit both.
-/// Use the last `executionOptions` argument to choose which stages run for this call.
+/// Use `executionOptions` to choose which stages run for this call.
+/// Optional `executionContext` passes application data to execution intercepts
+/// for this call. The data stays separate from provider input and event metadata.
 #[allow(clippy::too_many_arguments)]
 #[napi(
     ts_generic_types = "TRequest extends LlmRequestCompatible<TRequest>, TResponse extends JsonCompatible<TResponse>, TData extends JsonCompatible<TData> = Json, TMetadata extends JsonCompatible<TMetadata> = Json, TAnnotated extends JsonCompatible<TAnnotated> = Json, TEncoded extends LlmRequestCompatible<TEncoded> = LlmRequestShape, TDecodedResponse extends JsonCompatible<TDecodedResponse> = Json",
@@ -2384,8 +2421,13 @@ pub fn llm_call_execute_async<'env>(
         Callback,
     >,
     execution_options: Option<ExecutionOptions>,
+    #[napi(ts_arg_type = "LlmApplicationExecutionContext | null")] execution_context: Option<
+        Unknown<'env>,
+    >,
 ) -> Result<PromiseRaw<'env, Json>> {
-    let request: LlmRequest = parse_json(request, "LlmRequest")?;
+    let execution_context =
+        crate::llm_application_context::execution_context_json(execution_context)?;
+    let request: LlmRequest = parse_json(request.0, "LlmRequest")?;
     let pa_fn = Arc::new(PromiseAwareFn::new(env, &func)?);
     let func: LlmExecutionNextFn = Arc::new(move |request| {
         let pa_fn = pa_fn.clone();
@@ -2409,6 +2451,7 @@ pub fn llm_call_execute_async<'env>(
         codec_encode,
         response_codec_decode,
         execution_options,
+        execution_context,
     )
 }
 
@@ -2432,7 +2475,9 @@ pub fn llm_call_execute_async<'env>(
 /// the finalizer throws or rejects, the aggregated response is `null`. Consumers that
 /// stop reading early must await `stream.close()`, which aborts the signal and waits
 /// for producer cleanup. Supply `codecDecode` and `codecEncode` together or omit both.
-/// Use the last `executionOptions` argument to choose which stages run for this call.
+/// Use `executionOptions` to choose which stages run for this call.
+/// Optional `executionContext` passes application data to execution intercepts
+/// for this call. The data stays separate from provider input and event metadata.
 #[allow(clippy::too_many_arguments)]
 #[napi(
     ts_generic_types = "TRequest extends LlmRequestCompatible<TRequest>, TChunk extends JsonCompatible<TChunk>, TAggregate extends JsonCompatible<TAggregate> = Json, TData extends JsonCompatible<TData> = Json, TMetadata extends JsonCompatible<TMetadata> = Json, TAnnotated extends JsonCompatible<TAnnotated> = Json, TEncoded extends LlmRequestCompatible<TEncoded> = LlmRequestShape, TDecodedResponse extends JsonCompatible<TDecodedResponse> = Json",
@@ -2463,16 +2508,21 @@ pub fn llm_stream_call_execute<'env>(
         Callback,
     >,
     execution_options: Option<ExecutionOptions>,
+    #[napi(ts_arg_type = "LlmApplicationExecutionContext | null")] execution_context: Option<
+        Unknown<'env>,
+    >,
 ) -> Result<PromiseRaw<'env, LlmStream>> {
+    let execution_context =
+        crate::llm_application_context::execution_context_json(execution_context)?;
     let execution_options = execution_options.map(Into::into).unwrap_or_default();
     let attrs = LlmAttributes::from_bits_truncate(attributes.unwrap_or(0));
     let context = CallContext::capture(env)?;
     let parent = context.parent(handle);
-    let llm_request: LlmRequest = parse_json(request, "LlmRequest")?;
+    let llm_request: LlmRequest = parse_json(request.0, "LlmRequest")?;
 
     let wrapped_collector = match collector {
         Some(cb) => callable::wrap_js_collector_fn(callable::JsStreamCallback::new(env, &cb)?),
-        None => LlmCollector::from(|_: Json| Ok(())),
+        None => LlmCollector::from(|_: Value| Ok(())),
     };
 
     let finalizer_error = callable::FinalizerError::default();
@@ -2481,7 +2531,7 @@ pub fn llm_stream_call_execute<'env>(
             callable::JsStreamCallback::new(env, &cb)?,
             finalizer_error.clone(),
         ),
-        None => LlmFinalizer::from(|| Json::Null),
+        None => LlmFinalizer::from(|| Value::Null),
     };
 
     let producers = crate::promise_call::StreamCancellation::default();
@@ -2498,6 +2548,7 @@ pub fn llm_stream_call_execute<'env>(
                 .request(llm_request)
                 .func(default_fn)
                 .execution_options(execution_options)
+                .execution_context_opt(execution_context)
                 .collector(wrapped_collector)
                 .finalizer(wrapped_finalizer)
                 .parent(parent)
@@ -2826,8 +2877,10 @@ registration_api! {
     #[doc = " Register a tool execution intercept following the middleware chain pattern."]
     #[doc = ""]
     #[doc = " The `callable` receives `ToolExecutionContext` and `next`. The context"]
-    #[doc = " exposes `toolName`, `args`, and `toolCallId`; `toolCallId` is `null` when"]
-    #[doc = " the managed call has no provider-issued correlation identifier. Call"]
+    #[doc = " exposes `toolName`, `args`, `toolCallId`, and `executionContext`. The latter"]
+    #[doc = " is a host-supplied JSON object or `null`, separate from event metadata"]
+    #[doc = " and tool arguments; it grants no authorization. `toolCallId` is `null`"]
+    #[doc = " when the call has no provider-issued correlation identifier. Call"]
     #[doc = " `next(context.args)` to continue the chain, or return an outcome directly"]
     #[doc = " to short-circuit execution."]
     fn register_tool_execution_intercept(callable: "(context: ToolExecutionContext, next: <TNextArgs extends JsonCompatible<TNextArgs>>(args: TNextArgs) => ToolExecutionResult | Promise<ToolExecutionResult>) => TOutcome | Promise<TOutcome>", generics: "TOutcome extends ToolExecutionInterceptOutcomeCompatible<TOutcome>", plugin: method("registerToolExecutionIntercept", "tool execution intercept"))
@@ -3018,8 +3071,10 @@ registration_api! {
     #[doc = " Register a scope-local tool execution intercept following the middleware chain pattern."]
     #[doc = ""]
     #[doc = " The `callable` receives `ToolExecutionContext` and `next`. The context"]
-    #[doc = " exposes `toolName`, `args`, and `toolCallId`; `toolCallId` is `null` when"]
-    #[doc = " the managed call has no provider-issued correlation identifier. Call"]
+    #[doc = " exposes `toolName`, `args`, `toolCallId`, and `executionContext`. The latter"]
+    #[doc = " is a host-supplied JSON object or `null`, separate from event metadata"]
+    #[doc = " and tool arguments; it grants no authorization. `toolCallId` is `null`"]
+    #[doc = " when the call has no provider-issued correlation identifier. Call"]
     #[doc = " `next(context.args)` to continue the chain, or return an outcome directly"]
     #[doc = " to short-circuit execution."]
     fn scope_register_tool_execution_intercept(callable: "(context: ToolExecutionContext, next: <TNextArgs extends JsonCompatible<TNextArgs>>(args: TNextArgs) => ToolExecutionResult | Promise<ToolExecutionResult>) => TOutcome | Promise<TOutcome>", generics: "TOutcome extends ToolExecutionInterceptOutcomeCompatible<TOutcome>", scope: scope_uuid)
@@ -3226,7 +3281,7 @@ pub fn tool_request_intercepts<'env>(
     spawn_promise(
         env,
         context.run(async move {
-            core_tool_api::tool_request_intercepts(&name, args)
+            core_tool_api::tool_request_intercepts(&name, args.0)
                 .await
                 .map_err(Error::from)
         }),
@@ -3250,7 +3305,7 @@ pub fn tool_conditional_execution<'env>(
     spawn_promise(
         env,
         context.run(async move {
-            core_tool_api::tool_conditional_execution(&name, &args)
+            core_tool_api::tool_conditional_execution(&name, &args.0)
                 .await
                 .map_err(Error::from)
         }),
@@ -3271,7 +3326,7 @@ pub fn llm_request_intercepts<'env>(
     name: String,
     #[napi(ts_arg_type = "TRequest")] request: Json,
 ) -> Result<PromiseRaw<'env, Json>> {
-    let llm_request: LlmRequest = parse_json(request, "LlmRequest")?;
+    let llm_request: LlmRequest = parse_json(request.0, "LlmRequest")?;
     let context = CallContext::capture(env)?;
     spawn_promise(
         env,
@@ -3304,7 +3359,7 @@ pub fn llm_conditional_execution<'env>(
     env: &'env Env,
     #[napi(ts_arg_type = "TRequest")] request: Json,
 ) -> Result<PromiseRaw<'env, ()>> {
-    let llm_request: LlmRequest = parse_json(request, "LlmRequest")?;
+    let llm_request: LlmRequest = parse_json(request.0, "LlmRequest")?;
     let context = CallContext::capture(env)?;
     spawn_promise(
         env,
@@ -3467,12 +3522,15 @@ impl AtofExporter {
     }
 
     /// Return delivery diagnostics recorded by this exporter's stream sink.
+    /// Counts are capped at `Number.MAX_SAFE_INTEGER`.
     #[napi(
         ts_return_type = "Array<{ code: string; message: string; count: number }>",
         catch_unwind
     )]
     pub fn runtime_diagnostics(&self) -> Json {
-        exporter_runtime_diagnostics_json(self.inner.runtime_diagnostics())
+        Json(exporter_runtime_diagnostics_json(
+            self.inner.runtime_diagnostics(),
+        ))
     }
 }
 
@@ -3778,12 +3836,15 @@ macro_rules! otel_subscriber_methods {
             }
 
             /// Return bounded runtime diagnostics recorded by this subscriber.
+            /// Counts are capped at `Number.MAX_SAFE_INTEGER`.
             #[napi(
                 ts_return_type = "Array<{ code: string; message: string; count: number }>",
                 catch_unwind
             )]
             pub fn runtime_diagnostics(&self) -> Json {
-                exporter_runtime_diagnostics_json(self.inner.runtime_diagnostics())
+                Json(exporter_runtime_diagnostics_json(
+                    self.inner.runtime_diagnostics(),
+                ))
             }
 
             $(#[$shutdown_meta])*
@@ -3826,9 +3887,9 @@ struct CacheTelemetryOptions {
     provider: String,
     #[serde(alias = "request_id")]
     request_id: String,
-    usage: Option<Json>,
+    usage: Option<Value>,
     #[serde(default, alias = "request_facts")]
-    request_facts: Option<Json>,
+    request_facts: Option<Value>,
     #[serde(alias = "agent_id")]
     agent_id: String,
     #[serde(alias = "template_version")]
@@ -3849,7 +3910,7 @@ struct CacheRequestFactsOptions {
     #[serde(alias = "request_id")]
     request_id: String,
     #[serde(alias = "annotated_request")]
-    annotated_request: Json,
+    annotated_request: Value,
     #[serde(alias = "agent_id")]
     agent_id: String,
     timestamp: Option<String>,
@@ -3987,9 +4048,9 @@ impl AdaptiveRuntime {
         catch_unwind
     )]
     pub fn create(#[napi(ts_arg_type = "TConfig")] config: Json) -> Result<Self> {
-        let config: AdaptiveConfig = serde_json::from_value(config)
+        let (config, report) = CoreAdaptiveRuntime::validate_document(config.0)
             .map_err(|error| Error::invalid_argument(error.to_string()))?;
-        let report = validate_adaptive_config_or_err(&config)?;
+        let report = validate_adaptive_config_or_err(report)?;
         let state = Arc::new(tokio::sync::Mutex::new(Some(
             NodeAdaptiveRuntimeState::Pending { config, report },
         )));
@@ -4043,7 +4104,7 @@ impl AdaptiveRuntime {
             NodeAdaptiveRuntimeState::Pending { report, .. } => report,
             NodeAdaptiveRuntimeState::Ready(runtime) => runtime.report(),
         };
-        serde_json::to_value(report).map_err(Error::from)
+        serde_json::to_value(report).map(Json).map_err(Error::from)
     }
 
     /// Bind the runtime's ACG request rewrite to a scope.
@@ -4065,7 +4126,7 @@ impl AdaptiveRuntime {
         &self,
         #[napi(ts_arg_type = "TOptions")] options: Json,
     ) -> Result<Option<Json>> {
-        let options: CacheRequestFactsOptions = serde_json::from_value(options)
+        let options: CacheRequestFactsOptions = serde_json::from_value(options.0)
             .map_err(|error| Error::invalid_argument(error.to_string()))?;
         let _request_id = parse_uuid(&options.request_id, "requestId UUID")?;
         let _timestamp = parse_cache_telemetry_timestamp(options.timestamp.as_deref())?;
@@ -4073,16 +4134,15 @@ impl AdaptiveRuntime {
             parse_json(options.annotated_request, "annotatedRequest")?;
         self.ready("building cache request facts")?
             .build_cache_request_facts(&options.agent_id, &options.provider, &annotated_request)
-            .map(|facts| serde_json::to_value(&facts))
+            .map(|facts| serde_json::to_value(&facts).map(Json))
             .transpose()
             .map_err(Error::from)
     }
 }
 
 fn validate_adaptive_config_or_err(
-    config: &AdaptiveConfig,
+    report: nemo_relay_plugin_host::ConfigReport,
 ) -> Result<nemo_relay_plugin_host::ConfigReport> {
-    let report = CoreAdaptiveRuntime::validate_config(config);
     if report.has_errors() {
         let joined = report
             .diagnostics
@@ -4115,7 +4175,7 @@ fn parse_cache_telemetry_timestamp(timestamp: Option<&str>) -> Result<DateTime<U
     }
 }
 
-fn parse_cache_request_facts(value: Option<Json>) -> Result<Option<CacheRequestFacts>> {
+fn parse_cache_request_facts(value: Option<Value>) -> Result<Option<CacheRequestFacts>> {
     value
         .map(|value| parse_json(value, "requestFacts"))
         .transpose()
@@ -4129,9 +4189,9 @@ fn parse_cache_request_facts(value: Option<Json>) -> Result<Option<CacheRequestF
     catch_unwind
 )]
 pub fn validate_adaptive_config(#[napi(ts_arg_type = "TConfig")] config: Json) -> Result<Json> {
-    let config: AdaptiveConfig = serde_json::from_value(config)
+    let (_, report) = CoreAdaptiveRuntime::validate_document(config.0)
         .map_err(|error| Error::invalid_argument(error.to_string()))?;
-    serde_json::to_value(CoreAdaptiveRuntime::validate_config(&config)).map_err(Error::from)
+    serde_json::to_value(report).map(Json).map_err(Error::from)
 }
 
 /// Build one adaptive cache telemetry event from normalized usage.
@@ -4144,7 +4204,7 @@ pub fn validate_adaptive_config(#[napi(ts_arg_type = "TConfig")] config: Json) -
 pub fn build_cache_telemetry_event(
     #[napi(ts_arg_type = "TOptions")] options: Json,
 ) -> Result<Option<Json>> {
-    let options: CacheTelemetryOptions = serde_json::from_value(options)
+    let options: CacheTelemetryOptions = serde_json::from_value(options.0)
         .map_err(|error| Error::invalid_argument(error.to_string()))?;
     let provider = parse_cache_telemetry_provider(&options.provider)?;
     let request_id = parse_uuid(&options.request_id, "requestId UUID")?;
@@ -4169,7 +4229,7 @@ pub fn build_cache_telemetry_event(
         timestamp,
         request_facts.as_ref(),
     )
-    .map(|event| serde_json::to_value(&event))
+    .map(|event| serde_json::to_value(&event).map(Json))
     .transpose()
     .map_err(Error::from)
 }
@@ -4205,14 +4265,14 @@ pub fn register_plugin(
         .map(|func| {
             callable::SyncJsCallback::new(
                 &env,
-                callback_factory::wrap(&env, Wrapper::Middleware, &func)?,
+                callback_factory::wrap(&env, Wrapper::Sync, &func)?,
                 PLUGIN_VALIDATE_PREFIX,
                 None,
             )
         })
         .transpose()?;
     let register: Function<JsArgs2, JsArg> =
-        callback_factory::wrap(&env, Wrapper::Middleware, &register)?;
+        callback_factory::wrap(&env, Wrapper::Sync, &register)?;
     let register = callable::reply_tsfn(&env, &register, PLUGIN_REGISTER_PREFIX)?;
 
     register_plugin_impl(Arc::new(NodePlugin {
@@ -4389,10 +4449,14 @@ mod dynamic_plugin_close_state_tests;
 
 #[napi]
 impl PluginHostActivation {
-    /// Return the validation report produced by activation.
+    /// Return the plugin host report, including runtime diagnostics observed so far.
     #[napi(getter, ts_return_type = "PluginHostReport", catch_unwind)]
     pub fn report(&self) -> Result<Json> {
-        serde_json::to_value(self.close_state.report()).map_err(Error::from)
+        let mut report = self.close_state.report();
+        for diagnostic in &mut report.config.runtime_diagnostics {
+            diagnostic.count = diagnostic.count.min(JAVASCRIPT_MAX_SAFE_INTEGER);
+        }
+        serde_json::to_value(report).map(Json).map_err(Error::from)
     }
 
     /// Return whether this activation handle has not begun teardown.
@@ -4448,7 +4512,7 @@ pub fn initialize<'env>(
         env,
         async move {
             let config: nemo_relay_plugin_host::dynamic::PluginHostConfig =
-                parse_json(config, "plugin config")?;
+                parse_json(config.0, "plugin config")?;
             let activation = initialize_impl(config, additional_plugins_toml.map(Into::into))
                 .await
                 .map_err(Error::from)?;
@@ -4482,10 +4546,10 @@ pub fn validate(
     additional_plugins_toml: Option<String>,
 ) -> Result<Json> {
     let config: nemo_relay_plugin_host::dynamic::PluginHostConfig =
-        parse_json(config, "plugin config")?;
+        parse_json(config.0, "plugin config")?;
     let report =
         validate_impl(config, additional_plugins_toml.map(Into::into)).map_err(Error::from)?;
-    serde_json::to_value(report).map_err(Error::from)
+    serde_json::to_value(report).map(Json).map_err(Error::from)
 }
 
 /// Validate only the supplied static plugin configuration.
@@ -4495,13 +4559,15 @@ pub fn validate(
     catch_unwind
 )]
 pub fn validate_exact(#[napi(ts_arg_type = "TConfig")] config: Json) -> Result<Json> {
-    if config.get("diagnostics").is_some() {
+    if config.0.get("diagnostics").is_some() {
         return Err(Error::invalid_argument(
             "diagnostics is a host-only setting; use layered validation",
         ));
     }
-    let config: PluginConfig = parse_json(config, "plugin config")?;
-    serde_json::to_value(validate_exact_impl(config)).map_err(Error::from)
+    let config: PluginConfig = parse_json(config.0, "plugin config")?;
+    serde_json::to_value(validate_exact_impl(config))
+        .map(Json)
+        .map_err(Error::from)
 }
 
 /// List registered plugin kinds.

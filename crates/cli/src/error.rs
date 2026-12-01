@@ -112,7 +112,7 @@ pub(crate) enum CliError {
     /// The upstream needs an OpenID Connect sign-in that is missing or no longer valid.
     #[error("sign-in required: {0}")]
     SignInRequired(String),
-    /// A browser sign-in did not complete.
+    /// An OpenID Connect sign-in did not complete.
     #[error(transparent)]
     SignIn(#[from] crate::oidc::SignInError),
     /// The daemon definitively rejected the route credential; retrying cannot succeed.
@@ -136,6 +136,12 @@ pub(crate) enum CliError {
     Config(String),
     #[error("launcher error: {0}")]
     Launch(String),
+    /// The daemon is at a capacity limit and suggested how long to wait before retrying.
+    #[error("launcher error: {message}")]
+    ControlBusy {
+        message: String,
+        retry_after: std::time::Duration,
+    },
     #[error("{source}")]
     McpFailure {
         reason: McpFailureReason,
@@ -193,7 +199,7 @@ impl CliError {
             Self::Io(_) => "io",
             Self::Install(_) => "install",
             Self::Config(_) => "configuration",
-            Self::Launch(_) => "launch",
+            Self::Launch(_) | Self::ControlBusy { .. } => "launch",
             Self::McpFailure { source, .. } => source.log_kind(),
             Self::HookDelivery { source } => source.log_kind(),
             Self::PluginLifecycle { .. } => "plugin_lifecycle",
@@ -269,6 +275,16 @@ fn response_status(error: &CliError) -> StatusCode {
         | CliError::SignInRequired(_) => StatusCode::UNAUTHORIZED,
         CliError::InvalidPayload(_) => StatusCode::BAD_REQUEST,
         CliError::HookHttpFailure { status, .. } => *status,
+        CliError::SignIn(crate::oidc::SignInError::DiscoveryFailed { .. }) => {
+            StatusCode::BAD_GATEWAY
+        }
+        CliError::SignIn(crate::oidc::SignInError::TemporarilyUnavailable(_)) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        CliError::SignIn(
+            crate::oidc::SignInError::DeviceRequestFailed { .. }
+            | crate::oidc::SignInError::RefreshRejected { .. },
+        ) => StatusCode::BAD_GATEWAY,
         CliError::Upstream(_) | CliError::UpstreamTransport(_) => StatusCode::BAD_GATEWAY,
         CliError::ProviderFailure(failure) | CliError::Flow(FlowError::Upstream(failure)) => {
             failure

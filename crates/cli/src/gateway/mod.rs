@@ -30,10 +30,9 @@ use nemo_relay_codecs::resolve::{
 use nemo_relay_diagnostics::{CliFailureCode, FailureClass, SuccessCode};
 use nemo_relay_runtime::api::llm::gateway::{
     ResponseCompletionFn, execute as execute_gateway_stream,
+    execute_buffered as execute_gateway_buffered,
 };
-use nemo_relay_runtime::api::llm::{
-    LlmCallExecuteParams, LlmRequest, LlmStreamCallExecuteParams, llm_call_execute,
-};
+use nemo_relay_runtime::api::llm::{LlmCallExecuteParams, LlmRequest, LlmStreamCallExecuteParams};
 use nemo_relay_runtime::api::runtime::{
     LlmCodecIdentity, LlmExecutionNextFn, LlmFinalizerFn, LlmJsonStream, LlmStreamExecutionNextFn,
     LlmStreamInner, TASK_SCOPE_STACK,
@@ -55,7 +54,7 @@ use crate::operational::{
 };
 use crate::runtime_diagnostics::{self as diag, Operation};
 use crate::server::AppState;
-use crate::sessions::{GatewayCallPrep, GatewaySessionFinish, SessionManager};
+use crate::sessions::{GatewayCallContext, GatewayCallPrep, GatewaySessionFinish, SessionManager};
 
 /// Builds the same correlation input used by the foreground gateway without selecting its
 /// response-reencoding delivery path. Daemon workers use this before handing the provider body to
@@ -213,6 +212,10 @@ pub(crate) fn daemon_observable_headers(headers: &HeaderMap) -> serde_json::Map<
 #[path = "../../tests/coverage/shared/gateway_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "../../tests/coverage/shared/gateway_receipts_tests.rs"]
+mod receipt_tests;
+
 const INTERNAL_DISPATCH_URL_HEADER: &str = "x-nemo-relay-internal-dispatch-url";
 const INTERNAL_DISPATCH_ROUTE_HEADER: &str = "x-nemo-relay-internal-dispatch-route";
 const INTERNAL_DISPATCH_BACKEND_HEADER: &str = "x-nemo-relay-internal-dispatch-backend";
@@ -237,31 +240,84 @@ pub(crate) async fn daemon_execute(
             },
         allow_environment_provider_auth: daemon_allows_environment_provider_auth(request.headers()),
     };
-    let mut prepared =
-        prepare_gateway_request(&state.config, request, authorization, &path).await?;
+    let deadline = state
+        .config
+        .response_timeout()
+        .map(|timeout| tokio::time::Instant::now() + timeout);
+    let mut prepared = before_deadline(
+        deadline,
+        prepare_gateway_request(&state.config, request, authorization, &path),
+    )
+    .await??;
     let start = take_llm_gateway_start(&mut prepared);
-    let prep = state
-        .sessions
-        .prepare_gateway_call(&prepared.headers, start)
-        .await?;
-    // Balance daemon session accounting if the caller disconnects before response headers.
-    // After setup, streaming delivery owns its own guard; unary/error paths finish the call.
-    let guard = GatewayCallGuard::new(
-        state.sessions.clone(),
-        prep.session_id.clone(),
-        prep.owner_subagent_id.clone(),
-        None,
-        prep.session_finish,
-        operational.clone(),
-    );
-    let response_timeout = state.config.response_timeout();
-    let execution = run_managed_gateway(state, prepared, prep, operational, Some(guard));
-    match response_timeout {
-        Some(timeout) => match tokio::time::timeout(timeout, execution).await {
-            Ok(result) => result,
-            Err(_) => Err(CliError::Launch("provider response-head timeout".into())),
-        },
-        None => execution.await,
+    let prep = before_deadline(
+        deadline,
+        state
+            .sessions
+            .prepare_gateway_call(&prepared.headers, start),
+    )
+    .await??;
+    run_managed_gateway(state, prepared, prep, operational, deadline).await
+}
+
+fn response_head_timeout() -> CliError {
+    CliError::Launch("provider response-head timeout".into())
+}
+
+/// Marks a buffered call as cancelled when the client disconnects before it completes.
+///
+/// `marker` is declared before `future`, so it is dropped first: a client disconnect sets the flag
+/// before the call's completion guard runs, while a deadline drop inside `future` leaves it unset.
+struct CancelOnDrop<F> {
+    marker: CancelMarker,
+    future: std::pin::Pin<Box<F>>,
+}
+
+struct CancelMarker {
+    cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Drop for CancelMarker {
+    fn drop(&mut self) {
+        if let Some(cancelled) = self.cancelled.take() {
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl<F> CancelOnDrop<F> {
+    fn new(cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>, future: F) -> Self {
+        Self {
+            marker: CancelMarker {
+                cancelled: Some(cancelled),
+            },
+            future: Box::pin(future),
+        }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for CancelOnDrop<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let output = std::task::ready!(self.future.as_mut().poll(cx));
+        self.marker.cancelled = None;
+        std::task::Poll::Ready(output)
+    }
+}
+
+async fn before_deadline<F: std::future::Future>(
+    deadline: Option<tokio::time::Instant>,
+    future: F,
+) -> Result<F::Output, CliError> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future)
+            .await
+            .map_err(|_| response_head_timeout()),
+        None => Ok(future.await),
     }
 }
 
@@ -415,6 +471,8 @@ enum CapturedUpstreamFailure {
     },
     Transport(reqwest::Error),
     Authentication(CliError),
+    /// The provider answered with a success status, then its stream failed or was malformed.
+    StreamFailed,
 }
 
 #[derive(Default)]
@@ -424,12 +482,29 @@ struct CapturedUpstreamFailures {
 
 impl CapturedUpstreamFailures {
     fn capture(&self, failure: CapturedUpstreamFailure) -> FlowError {
+        FlowError::Internal(self.marker(failure))
+    }
+
+    /// Captures a failure while keeping the source error text for telemetry.
+    fn capture_with_source(
+        &self,
+        failure: CapturedUpstreamFailure,
+        source: FlowError,
+    ) -> FlowError {
+        let source = match source {
+            FlowError::Internal(message) => message,
+            other => other.to_string(),
+        };
+        FlowError::Internal(format!("{source} ({})", self.marker(failure)))
+    }
+
+    fn marker(&self, failure: CapturedUpstreamFailure) -> String {
         let token = uuid::Uuid::now_v7();
         self.entries
             .lock()
             .expect("captured upstream failures lock poisoned")
             .insert(token, failure);
-        FlowError::Internal(format!("{CAPTURED_UPSTREAM_FAILURE_PREFIX}{token}"))
+        format!("{CAPTURED_UPSTREAM_FAILURE_PREFIX}{token}")
     }
 
     /// Takes the single distinct captured attempt named in a worker-wrapped error.
@@ -605,6 +680,10 @@ impl futures_util::Stream for FirstEventTap {
 }
 
 impl LlmStreamInner for FirstEventTap {
+    fn cancel(self: std::pin::Pin<&mut Self>) {
+        self.get_mut().inner.cancel();
+    }
+
     fn terminalize(self: std::pin::Pin<&mut Self>) {
         self.get_mut().inner.terminalize();
     }
@@ -624,25 +703,30 @@ async fn run_managed_gateway(
     prepared: PreparedGatewayRequest,
     prep: GatewayCallPrep,
     operational: OperationalContext,
-    mut cancellation_guard: Option<GatewayCallGuard>,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Response<Body>, CliError> {
     let operational = operational.with_session(prep.session_id.clone());
+    let mut guard = GatewayCallGuard::new(
+        state.sessions.clone(),
+        prep.context.clone(),
+        None,
+        prep.session_finish,
+        operational.clone(),
+    );
     let codecs = codecs_for_route(prepared.provider);
     if prepared.streaming {
-        run_managed_streaming(
-            state,
-            prepared,
-            prep,
-            codecs,
-            operational,
-            cancellation_guard,
-        )
-        .await
+        run_managed_streaming(state, prepared, prep, codecs, operational, guard, deadline).await
     } else {
-        let result = run_managed_buffered(state, prepared, prep, codecs, operational).await;
-        if let Some(guard) = cancellation_guard.as_mut() {
-            guard.sessions.take();
-        }
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = CancelOnDrop::new(
+            cancelled.clone(),
+            before_deadline(
+                deadline,
+                run_managed_buffered(state, prepared, prep, codecs, operational, cancelled),
+            ),
+        )
+        .await?;
+        guard.finish().await;
         result
     }
 }
@@ -725,6 +809,10 @@ struct GatewayRequestCodec {
 }
 
 impl LlmCodec for GatewayRequestCodec {
+    fn redaction(&self) -> Option<&dyn nemo_relay_types::codec::redaction::LlmRequestRedaction> {
+        self.inner.redaction()
+    }
+
     fn codec_identity(&self) -> LlmCodecIdentity {
         self.inner.codec_identity()
     }
@@ -806,6 +894,7 @@ async fn run_managed_buffered(
     prep: GatewayCallPrep,
     codecs: RouteCodecs,
     operational: OperationalContext,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Response<Body>, CliError> {
     let upstream_failures = Arc::new(CapturedUpstreamFailures::default());
     let upstream_successes = Arc::new(CapturedUpstreamSuccesses::default());
@@ -818,17 +907,18 @@ async fn run_managed_buffered(
         operational.clone(),
     );
     let GatewayCallPrep {
+        context,
         scope_stack,
-        session_id,
+        session_id: _,
         provider_name,
         request,
         parent,
         attributes,
         metadata,
         model_name,
-        owner_subagent_id,
+        owner_subagent_id: _,
         record_task_response,
-        session_finish,
+        session_finish: _,
     } = prep;
     let provider_for_event = provider_name.clone();
     let params = LlmCallExecuteParams::builder()
@@ -843,7 +933,9 @@ async fn run_managed_buffered(
         .response_codec_opt(codecs.response)
         .build();
     let result = TASK_SCOPE_STACK
-        .scope(scope_stack, async move { llm_call_execute(params).await })
+        .scope(scope_stack, async move {
+            execute_gateway_buffered(params, cancelled).await
+        })
         .await;
     match result {
         Ok(response_json) => {
@@ -854,24 +946,12 @@ async fn run_managed_buffered(
             if record_task_response {
                 state
                     .sessions
-                    .record_gateway_response_hints(
-                        &session_id,
-                        owner_subagent_id.clone(),
-                        Cow::Owned(response_json),
-                    )
+                    .record_gateway_response_hints(&context, Cow::Owned(response_json))
                     .await;
             }
-            state
-                .sessions
-                .finish_gateway_call(&session_id, owner_subagent_id.as_deref(), session_finish)
-                .await;
             build_response(StatusCode::OK, headers, response_body)
         }
         Err(error) => {
-            state
-                .sessions
-                .finish_gateway_call(&session_id, owner_subagent_id.as_deref(), session_finish)
-                .await;
             if let Some(failure) = upstream_failures.take(&error) {
                 return selected_upstream_failure(failure);
             }
@@ -1013,18 +1093,9 @@ async fn run_managed_streaming(
     prep: GatewayCallPrep,
     codecs: RouteCodecs,
     operational: OperationalContext,
-    cancellation_guard: Option<GatewayCallGuard>,
+    mut guard: GatewayCallGuard,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Response<Body>, CliError> {
-    let mut guard = cancellation_guard.unwrap_or_else(|| {
-        GatewayCallGuard::new(
-            state.sessions.clone(),
-            prep.session_id.clone(),
-            prep.owner_subagent_id.clone(),
-            None,
-            prep.session_finish,
-            operational.clone(),
-        )
-    });
     let upstream_failures = Arc::new(CapturedUpstreamFailures::default());
     let upstream_successes = Arc::new(CapturedUpstreamSuccesses::default());
     let func = build_streaming_func(
@@ -1042,7 +1113,11 @@ async fn run_managed_streaming(
     // pipeline. This keeps non-LLM streaming paths working while typed codecs remain optional.
     let Some(streaming_codec) = codecs.streaming else {
         guard.finish().await;
-        return passthrough_streaming(state, prepared, Some(operational)).await;
+        return before_deadline(
+            deadline,
+            passthrough_streaming(state, prepared, Some(operational)),
+        )
+        .await?;
     };
     let streaming_codec: Arc<dyn StreamingCodec> = Arc::from(streaming_codec);
     let codec_for_stream = Arc::clone(&streaming_codec);
@@ -1056,22 +1131,22 @@ async fn run_managed_streaming(
     let finalizer = streaming_codec.finalizer();
 
     let GatewayCallPrep {
+        context,
         scope_stack,
-        session_id,
+        session_id: _,
         provider_name,
         request,
         parent,
         attributes,
         metadata,
         model_name,
-        owner_subagent_id,
+        owner_subagent_id: _,
         record_task_response,
         session_finish: _,
     } = prep;
     let (finalizer, response_completion, response_ready) = gateway_response_completion(
         state.sessions.clone(),
-        session_id.clone(),
-        owner_subagent_id.clone(),
+        context,
         record_task_response,
         finalizer,
     );
@@ -1089,20 +1164,27 @@ async fn run_managed_streaming(
         .codec_opt(codecs.request)
         .response_codec_opt(codecs.response)
         .build();
-    let json_stream_result = TASK_SCOPE_STACK
-        .scope(scope_stack, async move {
+    let json_stream_result = before_deadline(
+        deadline,
+        TASK_SCOPE_STACK.scope(scope_stack, async move {
             execute_gateway_stream(params, response_completion).await
-        })
-        .await;
+        }),
+    )
+    .await;
     let json_stream = match json_stream_result {
-        Ok(json_stream) => json_stream,
-        Err(error) => {
+        Ok(Ok(json_stream)) => json_stream,
+        Ok(Err(error)) => {
             guard.finish().await;
             if let Some(failure) = upstream_failures.take(&error) {
                 return selected_upstream_failure(failure);
             }
             operational::upstream_failed(&operational, "runtime");
             return Err(translate_runtime_error(error));
+        }
+        Err(timeout) => {
+            operational::upstream_failed(&operational, "response_head_timeout");
+            guard.finish().await;
+            return Err(timeout);
         }
     };
     guard.operational = operational;
@@ -1117,14 +1199,24 @@ async fn run_managed_streaming(
                 .expect("returned first event lock poisoned") = Some(event.clone());
         }),
     );
-    let body = match prepare_streaming_response_body(json_stream, provider_route, guard).await {
+    let body = match prepare_streaming_response_body(json_stream, provider_route, guard, deadline)
+        .await
+    {
         Ok(body) => body,
-        Err(error) => {
+        Err(CliError::Flow(error)) => {
             if let Some(failure) = upstream_failures.take(&error) {
+                if matches!(failure, CapturedUpstreamFailure::StreamFailed) {
+                    // The provider already answered 200, so keep it and report the failure
+                    // in-band, matching failures after the first event.
+                    let body = Body::from(encode_sse_error_frame(provider_route, 0));
+                    let headers = upstream_successes.response_headers(None, "text/event-stream");
+                    return build_response(StatusCode::OK, headers, body);
+                }
                 return selected_upstream_failure(failure);
             }
             return Err(translate_runtime_error(error));
         }
+        Err(error) => return Err(error),
     };
     // Match the first event the client receives, so replayed or pre-read streams still pick
     // the attempt that produced it. Later retries can't change headers already sent.
@@ -1143,8 +1235,7 @@ async fn run_managed_streaming(
 // response annotation. The observer retains the async fallback for busy sessions.
 fn gateway_response_completion(
     sessions: SessionManager,
-    session_id: String,
-    owner_subagent_id: Option<String>,
+    context: GatewayCallContext,
     record_task_response: bool,
     finalizer: LlmFinalizerFn,
 ) -> (LlmFinalizerFn, ResponseCompletionFn, oneshot::Receiver<()>) {
@@ -1152,16 +1243,11 @@ fn gateway_response_completion(
     let ready = Arc::new(Mutex::new(Some(ready)));
     let finalizer_ready = ready.clone();
     let finalizer_sessions = sessions.clone();
-    let finalizer_session_id = session_id.clone();
-    let finalizer_owner = owner_subagent_id.clone();
+    let finalizer_context = context.clone();
     let finalizer: LlmFinalizerFn = Box::new(move || {
         let response = finalizer();
         if (!record_task_response
-            || finalizer_sessions.try_record_gateway_response_hints(
-                &finalizer_session_id,
-                finalizer_owner,
-                &response,
-            ))
+            || finalizer_sessions.try_record_gateway_response_hints(&finalizer_context, &response))
             && let Some(ready) = finalizer_ready
                 .lock()
                 .expect("stream completion lock poisoned")
@@ -1180,11 +1266,7 @@ fn gateway_response_completion(
             if let Some(ready) = ready {
                 if record_task_response {
                     sessions
-                        .record_gateway_response_hints(
-                            &session_id,
-                            owner_subagent_id,
-                            Cow::Borrowed(response),
-                        )
+                        .record_gateway_response_hints(&context, Cow::Borrowed(response))
                         .await;
                 }
                 let _ = ready.send(());
@@ -1297,9 +1379,14 @@ fn build_streaming_func(
                 );
             }
             let index = upstream_successes.capture(None, response_headers);
-            let json_stream = sse_json_stream(response, operational);
+            let json_stream = sse_json_stream(response, operational).map(move |item| {
+                item.map_err(|error| {
+                    upstream_failures
+                        .capture_with_source(CapturedUpstreamFailure::StreamFailed, error)
+                })
+            });
             Ok(FirstEventTap::wrap(
-                json_stream,
+                LlmJsonStream::new(json_stream),
                 Box::new(move |event| upstream_successes.set_key(index, event.clone())),
             ))
         })
@@ -1444,22 +1531,31 @@ async fn prepare_streaming_response_body(
     response_stream: LlmJsonStream,
     route: ProviderRoute,
     mut guard: GatewayCallGuard,
-) -> Result<Body, FlowError> {
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Body, CliError> {
     guard.json_stream = Some(response_stream);
-    let first_event = match guard
-        .json_stream
-        .as_mut()
-        .expect("gateway stream installed")
-        .next()
-        .await
-    {
-        Some(Ok(event)) => Some(event),
-        Some(Err(error)) => {
+    let first_event = before_deadline(
+        deadline,
+        guard
+            .json_stream
+            .as_mut()
+            .expect("gateway stream installed")
+            .next(),
+    )
+    .await;
+    let first_event = match first_event {
+        Ok(Some(Ok(event))) => Some(event),
+        Ok(Some(Err(error))) => {
             operational::upstream_failed(&guard.operational, "runtime");
             guard.finish().await;
-            return Err(error);
+            return Err(CliError::Flow(error));
         }
-        None => None,
+        Ok(None) => None,
+        Err(timeout) => {
+            operational::upstream_failed(&guard.operational, "response_head_timeout");
+            guard.finish().await;
+            return Err(timeout);
+        }
     };
     let response_stream = guard.json_stream.take().expect("gateway stream installed");
     Ok(client_sse_body(response_stream, route, guard, first_event))
@@ -1509,8 +1605,7 @@ fn client_sse_body(
 // the in-flight gateway call asynchronously.
 struct GatewayCallGuard {
     sessions: Option<SessionManager>,
-    session_id: String,
-    owner_subagent_id: Option<String>,
+    context: GatewayCallContext,
     response_ready: Option<oneshot::Receiver<()>>,
     json_stream: Option<LlmJsonStream>,
     session_finish: GatewaySessionFinish,
@@ -1520,16 +1615,14 @@ struct GatewayCallGuard {
 impl GatewayCallGuard {
     fn new(
         sessions: SessionManager,
-        session_id: String,
-        owner_subagent_id: Option<String>,
+        context: GatewayCallContext,
         response_ready: Option<oneshot::Receiver<()>>,
         session_finish: GatewaySessionFinish,
         operational: OperationalContext,
     ) -> Self {
         Self {
             sessions: Some(sessions),
-            session_id,
-            owner_subagent_id,
+            context,
             response_ready,
             json_stream: None,
             session_finish,
@@ -1550,8 +1643,7 @@ impl GatewayCallGuard {
             // Cleanup must survive cancellation of the request awaiting it.
             let cleanup_task = tokio::spawn(complete_gateway_call(
                 sessions,
-                self.session_id.clone(),
-                self.owner_subagent_id.clone(),
+                self.context.clone(),
                 None,
                 self.session_finish,
             ));
@@ -1564,33 +1656,30 @@ impl GatewayCallGuard {
 
 async fn complete_gateway_call(
     sessions: SessionManager,
-    session_id: String,
-    owner_subagent_id: Option<String>,
+    context: GatewayCallContext,
     response_ready: Option<oneshot::Receiver<()>>,
     session_finish: GatewaySessionFinish,
 ) {
     if let Some(ready) = response_ready {
         let _ = ready.await;
     }
-    sessions
-        .finish_gateway_call(&session_id, owner_subagent_id.as_deref(), session_finish)
-        .await;
+    sessions.finish_gateway_call(&context, session_finish).await;
 }
 
 impl Drop for GatewayCallGuard {
     fn drop(&mut self) {
-        drop(self.json_stream.take());
+        if let Some(mut stream) = self.json_stream.take() {
+            stream.cancel();
+        }
         let Some(sessions) = self.sessions.take() else {
             return;
         };
         operational::upstream_cancelled(&self.operational);
-        let session_id = self.session_id.clone();
-        let owner_subagent_id = self.owner_subagent_id.clone();
+        let context = self.context.clone();
         let session_finish = self.session_finish;
         let cleanup = complete_gateway_call(
             sessions,
-            session_id,
-            owner_subagent_id,
+            context,
             self.response_ready.take(),
             session_finish,
         );
@@ -1718,7 +1807,7 @@ async fn forward_upstream_request(
         &forwarding.config,
     )
     .await?;
-    if let Some(operational) = operational {
+    let response = if let Some(operational) = operational {
         operational::upstream_started(operational, streaming);
         let request = http.execute(upstream);
         tokio::pin!(request);
@@ -1752,7 +1841,11 @@ async fn forward_upstream_request(
             })
             .inspect_err(diag::transport_error)
             .map_err(CliError::from)
+    }?;
+    if effective_request.is_some() {
+        crate::openshell_receipts::observe(response.headers(), response.status());
     }
+    Ok(response)
 }
 
 struct UpstreamForwardRequest<'a> {
@@ -2101,6 +2194,9 @@ fn translate_runtime_error(error: FlowError) -> CliError {
     match error {
         FlowError::GuardrailRejected(reason) => CliError::GuardrailRejected(reason),
         FlowError::Upstream(failure) => CliError::ProviderFailure(failure),
+        error if nemo_relay_plugin_host::is_worker_message_size_error(&error) => {
+            CliError::Flow(error)
+        }
         other => CliError::InvalidPayload(other.to_string()),
     }
 }
@@ -2122,6 +2218,12 @@ fn selected_upstream_failure(failure: CapturedUpstreamFailure) -> Result<Respons
         } => build_response(status, headers, Body::from(bytes)),
         CapturedUpstreamFailure::Transport(error) => Err(CliError::Upstream(error)),
         CapturedUpstreamFailure::Authentication(error) => Err(error),
+        CapturedUpstreamFailure::StreamFailed => Err(CliError::ProviderFailure(UpstreamFailure {
+            status: None,
+            body: "upstream stream failed".to_string(),
+            headers: Default::default(),
+            class: UpstreamFailureClass::Other,
+        })),
     }
 }
 

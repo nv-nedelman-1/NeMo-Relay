@@ -6,6 +6,7 @@
 import asyncio
 import base64
 import dataclasses
+import inspect
 import os
 import pickle
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
@@ -15,6 +16,7 @@ import pytest
 from pydantic import BaseModel
 
 from nemo_relay import (
+    ApplicationExecutionContext,
     Json,
     JsonObject,
     LLMRequest,
@@ -354,6 +356,34 @@ class TestTypedHelpers:
 
 
 class TestTypedToolExecute:
+    async def test_forwards_host_execution_context_separately_from_arguments(self) -> None:
+        seen = []
+        arguments: Json = {"value": 1}
+        host_context = cast(ApplicationExecutionContext, {"data": {"audit": {"label": "typed-host-context"}}})
+
+        def execute(arguments: Json) -> ToolExecutionResult[Json]:
+            return ToolExecutionResult(arguments)
+
+        async def observing(context, next_call):
+            seen.append(context.execution_context)
+            downstream = await next_call(context.args)
+            return ToolExecutionInterceptOutcome(downstream.result)
+
+        intercepts.register_tool_execution("typed_execution_context", 1, observing)
+        try:
+            result = await typed.tool_execute(
+                "typed_context",
+                arguments,
+                execute,
+                JsonPassthrough(),
+                JsonPassthrough(),
+                execution_context=host_context,
+            )
+            assert result.result == {"value": 1}
+            assert seen == [{"data": {"audit": {"label": "typed-host-context"}}}]
+        finally:
+            assert intercepts.deregister_tool_execution("typed_execution_context")
+
     @pytest.mark.parametrize(
         "argument_type", [NullableArguments, DefaultedNullableArguments, ConstructorExcludedArguments]
     )
@@ -449,52 +479,14 @@ class TestTypedToolExecute:
         ],
     )
     async def test_best_effort_tool_result_replays_with_a_fresh_codec(self, value, allowed_types, replayable) -> None:
-        """Replay portable results and rerun tools whose encoded values cannot be restored."""
-        from nemo_relay.adaptive import (
-            AdaptiveConfig,
-            AdaptiveRuntime,
-            ResponseCacheConfig,
-            ToolCacheConfig,
-            ToolOverride,
-        )
-
+        """Mark portable results replayable and restore them with a fresh codec."""
         codec = BestEffortAnyCodec(tool_result=True, allowed_types=allowed_types)
         encoded = cast(JsonObject, codec.to_json(value))
         assert encoded["cache"] == {"replayable": replayable}
-        expected = value if replayable else codec.from_json(encoded)
-        calls = 0
-
-        def execute(_args: Json) -> ToolExecutionResult[object]:
-            """Count tool executions and return the value and annotation used to verify replay."""
-            nonlocal calls
-            calls += 1
-            return ToolExecutionResult(value, {"source": "test"})
-
-        runtime = AdaptiveRuntime(
-            AdaptiveConfig(
-                response_cache=ResponseCacheConfig(
-                    namespace="typed-tool-replay",
-                    tools=ToolCacheConfig(enabled=True, overrides={"lookup": ToolOverride(cacheable=True)}),
-                )
-            ).to_dict()
-        )
-        await runtime.register()
-        try:
-            for call_id in ["call-1", "call-2"]:
-                outcome = await typed.tool_execute(
-                    "lookup",
-                    {},
-                    execute,
-                    JsonPassthrough(),
-                    BestEffortAnyCodec(tool_result=True, allowed_types=allowed_types),
-                    tool_call_id=call_id,
-                )
-                assert outcome.result == expected
-                assert type(outcome.result) is type(expected)
-                assert outcome.annotation == {"source": "test"}
-            assert calls == (1 if replayable else 2)
-        finally:
-            runtime.deregister()
+        if replayable:
+            restored = BestEffortAnyCodec(tool_result=True, allowed_types=allowed_types).from_json(encoded)
+            assert restored == value
+            assert type(restored) is type(value)
 
     async def test_dataclass_roundtrip(self) -> None:
         async def search(args: SearchArgs) -> ToolExecutionResult[SearchResult]:
@@ -827,7 +819,8 @@ class TestTypedLlmStreamExecute:
         assert len(chunks) >= 2
         assert len(collected) == len(chunks)
 
-    async def test_stream_dataclass_codec(self) -> None:
+    @pytest.mark.parametrize("async_callbacks", [False, True])
+    async def test_stream_dataclass_codec(self, async_callbacks: bool) -> None:
         """Streaming with DataclassCodec produces typed dataclass instances."""
 
         def stream_func(request):
@@ -845,13 +838,21 @@ class TestTypedLlmStreamExecute:
         def finalizer():
             return StreamResponse(chunks=[c.token for c in collected])
 
+        async def async_collector(chunk):
+            await asyncio.sleep(0)
+            collector(chunk)
+
+        async def async_finalizer():
+            await asyncio.sleep(0)
+            return finalizer()
+
         request = make_request()
         stream = await typed.llm_stream_execute(
             "dc_stream",
             request,
             stream_func,
-            collector,
-            finalizer,
+            async_collector if async_callbacks else collector,
+            async_finalizer if async_callbacks else finalizer,
             stream_chunk_codec,
             stream_response_codec,
         )
@@ -913,8 +914,13 @@ class TestTypedLlmStreamExecute:
             json_chunks = []
             async for chunk in func(request):
                 json_chunks.append(chunk)
-                collector(chunk)
-            return {"chunks": json_chunks, "final": finalizer(), "kwargs": kwargs}
+                result = collector(chunk)
+                if inspect.isawaitable(result):
+                    await result
+            response = finalizer()
+            if inspect.isawaitable(response):
+                response = await response
+            return {"chunks": json_chunks, "final": response, "kwargs": kwargs}
 
         async def stream_func(request):
             yield StreamChunk(token="hello")

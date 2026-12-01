@@ -35,6 +35,7 @@ struct Issuer {
     refresh_status: Option<StatusCode>,
     refresh_error: Option<&'static str>,
     omit_expires_in: bool,
+    expires_in: Option<u64>,
     /// A refresh moves this clock forward by the given seconds, like a slow issuer.
     refresh_takes: Option<(Arc<AtomicU64>, u64)>,
     grants: Vec<HashMap<String, String>>,
@@ -96,7 +97,14 @@ async fn discovery(State(issuer): State<Shared>) -> Json<serde_json::Value> {
 }
 
 async fn device(body: String) -> Response {
-    if parse_form(&body)["client_id"] == "no-device-grant" {
+    let form = parse_form(&body);
+    if form["client_id"] == "temporarily-unavailable-device-grant" {
+        return (StatusCode::SERVICE_UNAVAILABLE, "upstream down").into_response();
+    }
+    if form["client_id"] == "unreadable-device-response" {
+        return (StatusCode::OK, "not a JSON device response").into_response();
+    }
+    if form["client_id"] == "no-device-grant" {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -116,12 +124,12 @@ async fn device(body: String) -> Response {
     .into_response()
 }
 
-fn issued(access: &str, refresh: &str) -> Response {
+fn issued(access: &str, refresh: &str, expires_in: u64) -> Response {
     Json(json!({
         "access_token": access,
         "refresh_token": refresh,
         "token_type": "Bearer",
-        "expires_in": 3600,
+        "expires_in": expires_in,
     }))
     .into_response()
 }
@@ -142,7 +150,7 @@ async fn token(State(issuer): State<Shared>, body: String) -> Response {
                 state.device_replies.front().copied()
             };
             match reply.unwrap_or("issued") {
-                "issued" => issued("access-1", "refresh-1"),
+                "issued" => issued("access-1", "refresh-1", state.expires_in.unwrap_or(3600)),
                 "unavailable" => {
                     (StatusCode::BAD_GATEWAY, "<html>bad gateway</html>").into_response()
                 }
@@ -152,7 +160,7 @@ async fn token(State(issuer): State<Shared>, body: String) -> Response {
         "authorization_code" => {
             let challenge = super::browser::code_challenge(&form["code_verifier"]);
             if form["code"] == "code-1" && state.challenge.as_deref() == Some(challenge.as_str()) {
-                issued("access-1", "refresh-1")
+                issued("access-1", "refresh-1", state.expires_in.unwrap_or(3600))
             } else {
                 refused("invalid_grant")
             }
@@ -217,7 +225,9 @@ fn refresh_reply(state: &Issuer, form: &HashMap<String, String>) -> Response {
         (None, None) if form["refresh_token"] == "refresh-1" && state.omit_expires_in => {
             Json(json!({ "access_token": "access-2", "token_type": "Bearer" })).into_response()
         }
-        (None, None) if form["refresh_token"] == "refresh-1" => issued("access-2", "refresh-2"),
+        (None, None) if form["refresh_token"] == "refresh-1" => {
+            issued("access-2", "refresh-2", state.expires_in.unwrap_or(3600))
+        }
         (None, None) => refused("invalid_grant"),
     }
 }
@@ -239,20 +249,187 @@ async fn start_issuer() -> (OidcSource, Shared) {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn the_sign_in_lock_file_is_private() {
+async fn login_keeps_new_and_existing_sign_in_storage_private() {
     use std::os::unix::fs::PermissionsExt;
     let (source, _issuer) = start_issuer().await;
-    let dir = tempfile::tempdir().unwrap();
-    ensure_sessions_dir(dir.path()).unwrap();
-    let session = session_path(dir.path(), &source);
-    let _lock = super::session::SessionLock::acquire(&session)
+    for existing_mode in [None, Some(0o700), Some(0o755)] {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("config");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = parent.join("oidc");
+        if let Some(mode) = existing_mode {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        login(&dir, &source, LoginMethod::Device, |_| {})
+            .await
+            .unwrap();
+
+        for (path, expected) in [
+            (parent, 0o755),
+            (dir.clone(), 0o700),
+            (session_path(&dir, &source), 0o600),
+            (session_path(&dir, &source).with_extension("lock"), 0o600),
+        ] {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, expected, "{}", path.display());
+        }
+        assert_eq!(saved(&dir, &source).access_token, "access-1");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn login_repairs_existing_windows_sign_in_directory_access() {
+    use crate::filesystem::{create_private_dir, read_windows_dacl, windows_path_is_private};
+
+    let (source, _issuer) = start_issuer().await;
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("config");
+    std::fs::create_dir(&parent).unwrap();
+    crate::test_support::set_windows_dacl(&parent, "D:P(A;;FA;;;WD)");
+    let dir = parent.join("oidc");
+    create_private_dir(&dir).unwrap();
+    crate::test_support::set_windows_dacl(&dir, "D:P(A;;FA;;;WD)");
+    assert!(!windows_path_is_private(&dir).unwrap());
+    let parent_dacl = read_windows_dacl(&parent).unwrap();
+
+    login(&dir, &source, LoginMethod::Device, |_| {})
         .await
         .unwrap();
-    let mode = std::fs::metadata(session.with_extension("lock"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
+
+    assert!(windows_path_is_private(&dir).unwrap());
+    assert!(windows_path_is_private(&session_path(&dir, &source)).unwrap());
+    assert_eq!(saved(&dir, &source).access_token, "access-1");
+    assert_eq!(read_windows_dacl(&parent).unwrap(), parent_dacl);
+}
+
+#[test]
+fn sign_in_directory_rejects_files_and_blocked_parents() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("file");
+    std::fs::write(&file, b"unchanged").unwrap();
+    let permissions = std::fs::metadata(&file).unwrap().permissions();
+
+    assert!(ensure_sessions_dir(&file).is_err());
+    assert!(ensure_sessions_dir(&file.join("oidc")).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"unchanged");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions(), permissions);
+}
+
+#[cfg(unix)]
+#[test]
+fn sign_in_directory_protection_checks_ownership_before_changing_permissions() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::session::protect_unix_sessions_dir;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("oidc");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let directory = std::fs::File::open(&dir).unwrap();
+    let owner_uid = directory.metadata().unwrap().uid();
+
+    let result = protect_unix_sessions_dir(&dir, &directory, owner_uid.wrapping_add(1));
+
+    assert!(
+        matches!(result, Err(CliError::Config(ref message)) if message.contains("not owned by the current user")),
+        "{result:?}"
+    );
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    protect_unix_sessions_dir(&dir, &directory, owner_uid).unwrap();
+    assert_eq!(
+        std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sign_in_directory_protection_does_not_follow_a_replacement_symlink() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    use super::session::protect_unix_sessions_dir;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("oidc");
+    let moved_dir = root.path().join("moved-oidc");
+    let target = root.path().join("target");
+    for path in [&dir, &target] {
+        std::fs::create_dir(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let directory = std::fs::File::open(&dir).unwrap();
+    let owner_uid = directory.metadata().unwrap().uid();
+
+    std::fs::rename(&dir, &moved_dir).unwrap();
+    symlink(&target, &dir).unwrap();
+    protect_unix_sessions_dir(&dir, &directory, owner_uid).unwrap();
+
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        std::fs::metadata(&moved_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sign_in_directory_creation_preserves_permission_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root bypasses directory write restrictions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("config");
+    std::fs::create_dir(&parent).unwrap();
+    let original_permissions = std::fs::metadata(&parent).unwrap().permissions();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let dir = parent.join("oidc");
+
+    let result = ensure_sessions_dir(&dir);
+    let parent_mode =
+        std::fs::metadata(&parent).map(|metadata| metadata.permissions().mode() & 0o777);
+    std::fs::set_permissions(&parent, original_permissions).unwrap();
+
+    assert!(
+        matches!(result, Err(CliError::Io(ref error)) if error.kind() == std::io::ErrorKind::PermissionDenied),
+        "{result:?}"
+    );
+    assert!(!dir.try_exists().unwrap());
+    assert_eq!(parent_mode.unwrap(), 0o555);
+}
+
+#[cfg(unix)]
+#[test]
+fn sign_in_directory_rejects_symlinks_without_changing_the_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("config");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = parent.join("oidc");
+    symlink(&parent, &dir).unwrap();
+
+    assert!(ensure_sessions_dir(&dir).is_err());
+    assert_eq!(
+        std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
 }
 
 #[test]
@@ -281,6 +458,7 @@ fn store(dir: &Path, source: &OidcSource, refresh: Option<&str>, expires_at: u64
             access_token: "access-1".into(),
             refresh_token: refresh.map(str::to_owned),
             expires_at,
+            expires_in: None,
         },
     )
     .unwrap();
@@ -360,7 +538,46 @@ async fn device_polling_survives_slow_down_and_issuer_outages() {
 }
 
 #[tokio::test]
-async fn device_polling_retries_an_unreachable_issuer_until_the_code_expires() {
+async fn device_polling_reports_an_unresolved_issuer_outage() {
+    let (source, issuer) = start_issuer().await;
+
+    let error = error_text(poll(&issuer, &source, &["unavailable"], device_start(1, 60)).await);
+
+    assert!(error.contains(&source.issuer), "{error}");
+    assert!(error.contains("HTTP 502"), "{error}");
+    assert!(error.contains("try again later"), "{error}");
+    assert!(
+        error.starts_with("sign-in temporarily unavailable: "),
+        "{error}"
+    );
+    assert!(!error.contains("expired"), "{error}");
+    assert!(!error.contains("<html>"), "{error}");
+}
+
+#[tokio::test]
+async fn device_polling_reports_expiry_after_the_issuer_recovers() {
+    let (source, issuer) = start_issuer().await;
+
+    for reply in ["authorization_pending", "slow_down"] {
+        let error = error_text(
+            poll(
+                &issuer,
+                &source,
+                &["unavailable", reply],
+                device_start(1, 60),
+            )
+            .await,
+        );
+
+        assert_eq!(
+            error, "the sign-in code expired; run the login again",
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_polling_reports_an_unreachable_issuer_when_polling_ends() {
     let (source, _issuer) = start_issuer().await;
     let mut client = OidcClient::discover(&source).await.unwrap();
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -373,7 +590,9 @@ async fn device_polling_retries_an_unreachable_issuer_until_the_code_expires() {
             .await,
     );
 
-    assert!(error.contains("expired"), "{error}");
+    assert!(error.contains(&source.issuer), "{error}");
+    assert!(error.contains("could not be reached"), "{error}");
+    assert!(error.contains("try again later"), "{error}");
 }
 
 #[tokio::test]
@@ -382,7 +601,7 @@ async fn device_polling_keeps_the_issuers_long_interval_and_stops_before_an_expi
 
     let error = error_text(poll(&issuer, &source, &["issued"], device_start(120, 100)).await);
 
-    assert!(error.contains("expired"), "{error}");
+    assert_eq!(error, "the sign-in code expired; run the login again");
     assert!(issuer.lock().unwrap().grants.is_empty());
 }
 
@@ -392,7 +611,18 @@ async fn device_polling_stops_when_the_user_declines() {
 
     let error = error_text(poll(&issuer, &source, &["access_denied"], device_start(1, 60)).await);
 
-    assert!(error.contains("declined"), "{error}");
+    assert_eq!(error, "the sign-in was declined");
+}
+
+#[tokio::test]
+async fn device_polling_reports_provider_expiry_as_a_sign_in_error() {
+    let (source, issuer) = start_issuer().await;
+
+    let error =
+        error_text(poll(&issuer, &source, &["expired_token"], device_start(1, 3_600)).await);
+
+    assert_eq!(error, "the sign-in code expired; run the login again");
+    assert_eq!(issuer.lock().unwrap().grants.len(), 1);
 }
 
 #[tokio::test]
@@ -410,14 +640,47 @@ async fn gateway_token_reuses_a_fresh_access_token_without_calling_the_issuer() 
 }
 
 #[tokio::test]
-async fn gateway_token_follows_the_token_expiry_not_a_fixed_cache_interval() {
+async fn fresh_five_minute_tokens_are_reused_by_cli_and_gateway() {
     let (source, issuer) = start_issuer().await;
+    issuer.lock().unwrap().expires_in = Some(300);
+    let session = poll(&issuer, &source, &["issued"], device_start(1, 60))
+        .await
+        .unwrap();
+    let now = session.expires_at - 300 + 1;
+    let dir = tempfile::tempdir().unwrap();
+    ensure_sessions_dir(dir.path()).unwrap();
+    let path = session_path(dir.path(), &source);
+    write_session(&path, &session).unwrap();
+
+    assert_eq!(
+        current_token(dir.path(), &source, &|| now).await.unwrap(),
+        "access-1"
+    );
+
+    // A fresh gateway token must not wait for another process to release the lock.
+    let _held = super::session::SessionLock::acquire(&path).await.unwrap();
+    tokio::time::pause();
+    let token = tokio::time::timeout(
+        Duration::from_secs(1),
+        upstream_token_in(dir.path(), &source, &|| now),
+    )
+    .await
+    .expect("a fresh gateway token should bypass the refresh lock")
+    .unwrap();
+    assert_eq!(token, "access-1");
+    assert_eq!(issuer.lock().unwrap().grants.len(), 1);
+}
+
+#[tokio::test]
+async fn legacy_sign_ins_gain_lifetime_aware_refresh_on_renewal() {
+    let (source, issuer) = start_issuer().await;
+    issuer.lock().unwrap().expires_in = Some(300);
     let dir = tempfile::tempdir().unwrap();
     store(
         dir.path(),
         &source,
         Some("refresh-1"),
-        1_000 + REFRESH_MARGIN_SECS - 1,
+        1_000 + MAX_REFRESH_MARGIN_SECS - 1,
     );
 
     let token = upstream_token_in(dir.path(), &source, &|| 1_000)
@@ -428,7 +691,48 @@ async fn gateway_token_follows_the_token_expiry_not_a_fixed_cache_interval() {
     assert_eq!(issuer.lock().unwrap().grants.len(), 1);
     let session = saved(dir.path(), &source);
     assert_eq!(session.refresh_token.as_deref(), Some("refresh-2"));
-    assert_eq!(session.expires_at, 1_000 + 3600);
+    assert_eq!(session.expires_at, 1_000 + 300);
+    assert_eq!(session.expires_in, Some(300));
+    assert_eq!(
+        current_token(dir.path(), &source, &|| 1_001).await.unwrap(),
+        "access-2"
+    );
+    assert_eq!(issuer.lock().unwrap().grants.len(), 1);
+}
+
+#[test]
+fn token_freshness_respects_lifetime_expiry_and_legacy_boundaries() {
+    for (expires_in, expires_at, now, expected) in [
+        (Some(300), 1_300, 1_149, true),
+        (Some(300), 1_300, 1_150, false),
+        (Some(300), 1_300, 1_300, false),
+        (Some(299), 1_299, 1_149, true),
+        (Some(299), 1_299, 1_150, false),
+        (Some(3600), 4_600, 4_299, true),
+        (Some(3600), 4_600, 4_300, false),
+        (Some(1), 1_001, 1_000, true),
+        (Some(1), 1_001, 1_001, false),
+        (Some(0), 1_000, 1_000, false),
+        (None, 1_300, 999, true),
+        (None, 1_300, 1_000, false),
+        (Some(u64::MAX), u64::MAX, u64::MAX - 301, true),
+        (Some(u64::MAX), u64::MAX, u64::MAX - 300, false),
+        (Some(u64::MAX), u64::MAX, u64::MAX, false),
+    ] {
+        let session = Session {
+            issuer: "https://issuer.example".into(),
+            client_id: CLIENT_ID.into(),
+            access_token: "access-1".into(),
+            refresh_token: Some("refresh-1".into()),
+            expires_at,
+            expires_in,
+        };
+        assert_eq!(
+            session.is_fresh_at(now),
+            expected,
+            "lifetime={expires_in:?}, expiry={expires_at}, now={now}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -670,18 +974,21 @@ async fn gateway_error_without_a_sign_in_names_the_login_command() {
 
 #[tokio::test]
 async fn concurrent_token_calls_refresh_once() {
-    let (source, issuer) = start_issuer().await;
-    let dir = tempfile::tempdir().unwrap();
-    store(dir.path(), &source, Some("refresh-1"), 0);
+    for expires_in in [300, 3600] {
+        let (source, issuer) = start_issuer().await;
+        issuer.lock().unwrap().expires_in = Some(expires_in);
+        let dir = tempfile::tempdir().unwrap();
+        store(dir.path(), &source, Some("refresh-1"), 0);
 
-    let (a, b) = tokio::join!(
-        current_token(dir.path(), &source, &|| 1_000),
-        current_token(dir.path(), &source, &|| 1_000),
-    );
+        let (a, b) = tokio::join!(
+            current_token(dir.path(), &source, &|| 1_000),
+            current_token(dir.path(), &source, &|| 1_000),
+        );
 
-    assert_eq!(a.unwrap(), "access-2");
-    assert_eq!(b.unwrap(), "access-2");
-    assert_eq!(issuer.lock().unwrap().grants.len(), 1);
+        assert_eq!(a.unwrap(), "access-2");
+        assert_eq!(b.unwrap(), "access-2");
+        assert_eq!(issuer.lock().unwrap().grants.len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -697,20 +1004,70 @@ async fn token_asks_for_login_when_the_issuer_rejects_the_refresh_token() {
 }
 
 #[tokio::test]
+async fn token_refresh_credential_rejections_remain_unauthorized() {
+    for rejection in ["invalid_grant", "invalid_client"] {
+        let (source, issuer) = start_issuer().await;
+        issuer.lock().unwrap().refresh_error = Some(rejection);
+        let directory = tempfile::tempdir().unwrap();
+        store(directory.path(), &source, Some("refresh-1"), 0);
+
+        let error = current_token(directory.path(), &source, &|| 1_000)
+            .await
+            .expect_err("rejected refresh credentials must require a new sign-in");
+
+        assert!(matches!(&error, CliError::SignInRequired(_)), "{error}");
+        assert!(
+            error.to_string().contains("nemo-relay auth login"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("refresh-1"), "{error}");
+        assert_eq!(error.into_response().status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
 async fn token_keeps_the_sign_in_when_the_issuer_is_unavailable() {
-    let (source, issuer) = start_issuer().await;
-    issuer.lock().unwrap().refresh_status = Some(StatusCode::SERVICE_UNAVAILABLE);
-    let dir = tempfile::tempdir().unwrap();
-    store(dir.path(), &source, Some("refresh-1"), 0);
+    for status in [
+        StatusCode::BAD_GATEWAY,
+        StatusCode::SERVICE_UNAVAILABLE,
+        StatusCode::GATEWAY_TIMEOUT,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let (source, issuer) = start_issuer().await;
+        issuer.lock().unwrap().refresh_status = Some(status);
+        let directory = tempfile::tempdir().unwrap();
+        store(directory.path(), &source, Some("refresh-1"), 0);
+        let path = session_path(directory.path(), &source);
+        let original = std::fs::read(&path).unwrap();
 
-    let error = error_text(current_token(dir.path(), &source, &|| 1_000).await);
+        let error = current_token(directory.path(), &source, &|| 1_000)
+            .await
+            .expect_err("an expired sign-in must not succeed during an issuer outage");
 
-    assert!(!error.contains("auth login"), "{error}");
-    assert!(error.contains("try again"), "{error}");
-    assert_eq!(
-        saved(dir.path(), &source).refresh_token.as_deref(),
-        Some("refresh-1")
-    );
+        assert!(
+            matches!(
+                &error,
+                CliError::SignIn(SignInError::TemporarilyUnavailable(_))
+            ),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.starts_with("sign-in temporarily unavailable: "),
+            "{message}"
+        );
+        assert!(message.contains(&format!("HTTP {status}")), "{message}");
+        assert!(message.contains("try again later"), "{message}");
+        assert!(
+            !message.contains("access-1") && !message.contains("refresh-1"),
+            "{message}"
+        );
+        assert_eq!(
+            error.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 }
 
 #[tokio::test]
@@ -722,8 +1079,17 @@ async fn token_keeps_the_sign_in_when_the_issuer_refuses_for_another_reason() {
 
     let error = error_text(current_token(dir.path(), &source, &|| 1_000).await);
 
-    assert!(error.contains("temporarily_unavailable"), "{error}");
-    assert!(!error.contains("auth login"), "{error}");
+    assert_eq!(
+        error,
+        format!(
+            "{} refused the sign-in refresh: temporarily_unavailable",
+            source.issuer
+        )
+    );
+    assert_eq!(
+        saved(dir.path(), &source).refresh_token.as_deref(),
+        Some("refresh-1")
+    );
 }
 
 #[tokio::test]
@@ -763,6 +1129,51 @@ fn sign_in_state_reports_what_doctor_shows() {
 
     store(dir.path(), &source, None, 2_000);
     assert_eq!(state(3_000), SignInState::ExpiredSignInAgain);
+}
+
+#[tokio::test]
+async fn discovery_failures_report_sign_in_context_and_preserve_request_errors() {
+    for (response_status, response_body) in [
+        (StatusCode::SERVICE_UNAVAILABLE, "provider unavailable"),
+        (StatusCode::OK, "not a JSON discovery document"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let source = OidcSource::new(&issuer, CLIENT_ID, None);
+        let application = Router::new().route(
+            "/.well-known/openid-configuration",
+            get(move || async move { (response_status, response_body) }),
+        );
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, application).await.unwrap();
+        });
+
+        let result = OidcClient::discover(&source).await;
+        server_task.abort();
+        if let Err(error) = server_task.await {
+            assert!(error.is_cancelled(), "{error}");
+        }
+        let error = result.err().expect("discovery should fail");
+
+        assert!(
+            matches!(
+                &error,
+                CliError::SignIn(SignInError::DiscoveryFailed { .. })
+            ),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("could not discover sign-in provider {issuer}: ")),
+            "{error}"
+        );
+        assert!(
+            std::error::Error::source(&error)
+                .expect("the discovery error should retain its cause")
+                .is::<reqwest::Error>()
+        );
+    }
 }
 
 #[tokio::test]
@@ -836,6 +1247,43 @@ async fn a_refused_device_sign_in_shows_the_issuers_error() {
 }
 
 #[tokio::test]
+async fn device_request_failures_keep_sign_in_context_and_gateway_status() {
+    for (client_identifier, expected_status, expected_prefix) in [
+        (
+            "temporarily-unavailable-device-grant",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sign-in temporarily unavailable: ",
+        ),
+        (
+            "unreadable-device-response",
+            StatusCode::BAD_GATEWAY,
+            "could not start device sign-in with ",
+        ),
+    ] {
+        let (source, _issuer) = start_issuer().await;
+        let source = OidcSource::new(&source.issuer, client_identifier, None);
+        let client = OidcClient::discover(&source).await.unwrap();
+
+        let error = client
+            .device_login("openid", |_| {})
+            .await
+            .err()
+            .expect("device startup should fail");
+
+        assert!(error.to_string().starts_with(expected_prefix), "{error}");
+        assert!(error.to_string().contains(&source.issuer), "{error}");
+        if expected_status == StatusCode::BAD_GATEWAY {
+            assert!(
+                std::error::Error::source(&error)
+                    .expect("decode failure must retain its cause")
+                    .is::<reqwest::Error>()
+            );
+        }
+        assert_eq!(error.into_response().status(), expected_status);
+    }
+}
+
+#[tokio::test]
 async fn a_missing_sign_in_is_reported_as_sign_in_required() {
     let dir = tempfile::tempdir().unwrap();
     let source = OidcSource::new("https://issuer.example", CLIENT_ID, None);
@@ -857,7 +1305,10 @@ async fn a_token_reply_without_expires_in_is_refused_and_keeps_the_old_sign_in()
 
     let error = error_text(current_token(dir.path(), &source, &|| 1_000).await);
 
-    assert!(error.contains("expires_in"), "{error}");
+    assert_eq!(
+        error,
+        "the sign-in was not completed: the issuer returned an access token without expires_in"
+    );
     assert_eq!(saved(dir.path(), &source).access_token, "access-1");
 }
 
@@ -935,7 +1386,10 @@ async fn a_lock_wait_timeout_does_not_return_an_expired_token() {
 
     let error = error_text(current_token(dir.path(), &source, &|| 1_000).await);
 
-    assert!(error.contains("did not finish in time"), "{error}");
+    assert_eq!(
+        error,
+        "sign-in temporarily unavailable: another sign-in update did not finish in time"
+    );
 }
 
 #[tokio::test]
