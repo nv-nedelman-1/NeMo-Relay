@@ -46,7 +46,7 @@ pub(crate) struct GatewayCallPrep {
     pub(crate) metadata: Value,
     pub(crate) model_name: Option<String>,
     pub(crate) owner_subagent_id: Option<String>,
-    /// False for internal calls whose responses must not alter conversation output or hints.
+    /// False for calls whose responses must not alter conversation output or hints.
     pub(crate) record_task_response: bool,
     pub(crate) session_finish: GatewaySessionFinish,
 }
@@ -58,7 +58,15 @@ pub(crate) struct GatewayCallContext {
     pub(crate) session_instance_identifier: uuid::Uuid,
     pub(crate) owner_subagent_identifier: Option<String>,
     pub(crate) worker_scope_identifier: Option<uuid::Uuid>,
+    pub(crate) candidate_workers: Vec<CandidateWorker>,
     pub(crate) original_parent_identifier: Option<uuid::Uuid>,
+    pub(crate) call_sequence: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CandidateWorker {
+    pub(crate) identifier: String,
+    pub(crate) scope_identifier: uuid::Uuid,
 }
 
 /// Cleanup policy for the session selected by one gateway request.

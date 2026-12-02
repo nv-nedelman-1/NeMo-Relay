@@ -9,7 +9,7 @@ use crate::api::event::{
 use crate::api::runtime::global_context;
 use crate::api::runtime::scope_stack::ScopeStackHandle;
 use crate::api::runtime::scope_stack::snapshot_scope_stack;
-use crate::api::runtime::subscriber_dispatcher::{self, SubscriberDelivery};
+use crate::api::runtime::subscriber_dispatcher::{self, EventTransformFn, SubscriberDelivery};
 use crate::api::runtime::{
     current_scope_stack, task_scope_push, task_scope_remove, task_scope_top,
 };
@@ -18,7 +18,7 @@ use crate::api::shared::{
     snapshot_event_subscribers,
 };
 use crate::error::{FlowError, Result};
-use crate::json::Json;
+use crate::json::{Json, enforce_json_depth};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use typed_builder::TypedBuilder;
@@ -278,6 +278,20 @@ pub fn get_handle() -> Result<ScopeHandle> {
 /// The start event is queued with subscriber and sanitizer snapshots captured
 /// while the new scope is active.
 pub fn push_scope(params: PushScopeParams<'_>) -> Result<ScopeHandle> {
+    push_scope_inner(params, None)
+}
+
+fn push_scope_inner(
+    mut params: PushScopeParams<'_>,
+    transform: Option<EventTransformFn>,
+) -> Result<ScopeHandle> {
+    enforce_json_depth(
+        params
+            .data
+            .iter_mut()
+            .chain(&mut params.metadata)
+            .chain(&mut params.input),
+    )?;
     ensure_runtime_owner()?;
     let parent_uuid = resolve_parent_uuid(params.parent);
     let (handle, event, subscribers, emission_scope_stack) = {
@@ -310,12 +324,22 @@ pub fn push_scope(params: PushScopeParams<'_>) -> Result<ScopeHandle> {
         crate::api::resource_metrics::register_agent_scope(handle.clone(), current_scope_stack());
     }
     let sanitizers = snapshot_event_sanitizers(&event, &emission_scope_stack).unwrap_or_default();
-    let _ = subscriber_dispatcher::dispatch_sanitized_event(
-        event,
-        sanitizers,
-        &subscribers,
-        emission_scope_stack,
-    );
+    if let Some(transform) = transform {
+        let _ = subscriber_dispatcher::dispatch_transformed_event(
+            event,
+            transform,
+            sanitizers,
+            &subscribers,
+            emission_scope_stack,
+        );
+    } else {
+        let _ = subscriber_dispatcher::dispatch_sanitized_event(
+            event,
+            sanitizers,
+            &subscribers,
+            emission_scope_stack,
+        );
+    }
     Ok(handle)
 }
 
@@ -347,7 +371,7 @@ pub fn push_scope(params: PushScopeParams<'_>) -> Result<ScopeHandle> {
 /// snapshot, so cleanup does not change the middleware applied to the emitted
 /// event.
 pub fn pop_scope(params: PopScopeParams<'_>) -> Result<()> {
-    pop_scope_inner(params, false).map(|_| ())
+    pop_scope_inner(params, false, None).map(|_| ())
 }
 
 /// Pop the current scope and return a receipt for its scope-end subscriber delivery.
@@ -358,15 +382,94 @@ pub fn pop_scope(params: PopScopeParams<'_>) -> Result<()> {
 pub fn pop_scope_with_subscriber_delivery(
     params: PopScopeParams<'_>,
 ) -> Result<SubscriberDelivery> {
-    pop_scope_inner(params, true)?.ok_or_else(|| {
+    pop_scope_with_transform(params, None)
+}
+
+fn pop_scope_with_transform(
+    params: PopScopeParams<'_>,
+    transform: Option<EventTransformFn>,
+) -> Result<SubscriberDelivery> {
+    pop_scope_inner(params, true, transform)?.ok_or_else(|| {
         FlowError::Internal("tracked scope pop did not create a subscriber delivery receipt".into())
     })
 }
 
+/// Internal gateway support. This module has no compatibility guarantee.
+#[doc(hidden)]
+pub mod gateway {
+    use super::*;
+    use crate::api::llm::gateway::ResponseTelemetry;
+    use crate::api::runtime::subscriber_dispatcher::ProjectionApproval;
+    use std::sync::LazyLock;
+    use tokio::sync::oneshot;
+
+    static LLM_RESPONSE_PROJECTION: LazyLock<ProjectionApproval> =
+        LazyLock::new(ProjectionApproval::default);
+    static GATEWAY_REQUEST_PROMPT: LazyLock<ProjectionApproval> =
+        LazyLock::new(ProjectionApproval::default);
+
+    /// Open a turn whose input text was copied from the current provider request.
+    pub fn push_scope_with_request_prompt(params: PushScopeParams<'_>) -> Result<ScopeHandle> {
+        push_scope_inner(
+            params,
+            Some(Box::new(|event| {
+                Box::pin(async move {
+                    GATEWAY_REQUEST_PROMPT.record(|| Json::Null);
+                    event
+                })
+            })),
+        )
+    }
+
+    /// True for the turn START publication that copied a gateway request prompt.
+    pub fn has_projected_gateway_request_prompt() -> bool {
+        GATEWAY_REQUEST_PROMPT.matches(&Json::Null)
+    }
+
+    /// True when the data exactly matches the targeted LLM response reused for this turn.
+    pub fn response_telemetry_derived(data: &Json) -> bool {
+        LLM_RESPONSE_PROJECTION.matches(data)
+    }
+
+    /// Resolve turn output on the publication queue after the LLM end event.
+    /// Keep the boundary and its metadata when response telemetry is missing,
+    /// omitted, or out of order. The hook payload can contain a second copy of
+    /// the response, so only a legacy decision can restore response data from
+    /// outside the sanitized LLM event.
+    pub fn pop_scope_with_response_delivery(
+        params: PopScopeParams<'_>,
+        legacy_output: Json,
+        mut response: oneshot::Receiver<ResponseTelemetry>,
+    ) -> Result<SubscriberDelivery> {
+        pop_scope_with_transform(
+            params,
+            Some(Box::new(move |mut event| {
+                Box::pin(async move {
+                    // Never wait on the serial dispatcher for another event.
+                    let data = match response.try_recv() {
+                        Ok(ResponseTelemetry::Legacy) => Some(legacy_output),
+                        Ok(ResponseTelemetry::Targeted(Some(data))) => {
+                            LLM_RESPONSE_PROJECTION.record(|| data.clone());
+                            Some(data)
+                        }
+                        Ok(ResponseTelemetry::Targeted(None)) | Err(_) => None,
+                    };
+                    if let crate::api::event::Event::Scope(scope) = &mut event {
+                        scope.base.data = data;
+                    }
+                    event
+                })
+            })),
+        )
+    }
+}
+
 fn pop_scope_inner(
-    params: PopScopeParams<'_>,
+    mut params: PopScopeParams<'_>,
     track_delivery: bool,
+    transform: Option<EventTransformFn>,
 ) -> Result<Option<SubscriberDelivery>> {
+    enforce_json_depth(params.output.iter_mut().chain(&mut params.metadata))?;
     ensure_runtime_owner()?;
     let scope_stack = current_scope_stack();
     let (scope, event, subscribers, emission_scope_stack) = {
@@ -413,6 +516,7 @@ fn pop_scope_inner(
     if track_delivery {
         subscriber_dispatcher::dispatch_sanitized_event_with_delivery(
             event,
+            transform,
             sanitizers,
             &subscribers,
             publication_scope_stack,
@@ -460,7 +564,8 @@ fn pop_scope_inner(
 /// # Notes
 /// The mark event is queued with subscriber and sanitizer snapshots captured
 /// from the active scope stack.
-pub fn event(params: EmitMarkEventParams<'_>) -> Result<()> {
+pub fn event(mut params: EmitMarkEventParams<'_>) -> Result<()> {
+    enforce_json_depth(params.data.iter_mut().chain(&mut params.metadata))?;
     ensure_runtime_owner()?;
     let metadata = metadata_with_log_severity(params.metadata, params.severity)?;
     let scope_stack = current_scope_stack();

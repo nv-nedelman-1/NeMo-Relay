@@ -397,6 +397,7 @@ pub(crate) fn alias_for_child_session(
     SessionAlias::new(
         context.parent_session_id.clone(),
         child_session_id.clone(),
+        AgentKind::Codex,
         json!({
             "thread_source": "subagent",
             "codex_parent_thread_id": context.parent_session_id.clone(),
@@ -406,7 +407,7 @@ pub(crate) fn alias_for_child_session(
 }
 
 // Copies Codex thread fields from the subagent scope onto LLM spans whenever ownership resolves to
-// that subagent. The owner may have been explicit, sticky, inferred from a recent tool, or hinted;
+// that subagent. The owner may have been explicit, hinted, or learned from the request;
 // using the scope metadata gives every path the same debug/filter fields. Local transcript paths
 // stay on the subagent scope only; copying them onto every LLM span would broaden filesystem path
 // exposure in remote exporters.

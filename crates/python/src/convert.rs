@@ -11,12 +11,17 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use nemo_relay_types::error::FlowError;
-use pyo3::exceptions::PyRuntimeError;
+use nemo_relay_types::{JSON_DEPTH_EXCEEDED, MAX_JSON_DEPTH};
+use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::types::{
-    PyByteArray, PyBytes, PyDict, PyFrozenSet, PyMapping, PySequence, PySet, PyString,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyMapping, PySequence,
+    PySet, PyString,
 };
 use pyo3::{intern, prelude::*};
+use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
+
+const SERDE_JSON_RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
 
 /// Convert a [`FlowError`] into Python exception the caller sees.
 ///
@@ -58,149 +63,162 @@ fn validate_context_container_length(
     Ok(())
 }
 
-fn charge_context_value(
-    value: &Bound<'_, PyAny>,
-    remaining_context_units: &mut Option<usize>,
-) -> PyResult<()> {
-    if let Some(remaining_units) = remaining_context_units {
-        let minimum_units = if value.is_instance_of::<PyString>()
-            || value.is_instance_of::<PyBytes>()
-            || value.is_instance_of::<PyByteArray>()
-        {
-            value.len()?.saturating_add(1)
-        } else {
-            1
-        };
-        *remaining_units = remaining_units.checked_sub(minimum_units).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(
-                "tool execution context exceeds 16384 serialized bytes",
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn validate_acyclic(
-    value: &Bound<'_, PyAny>,
-    active_containers: &mut HashSet<usize>,
-    parent_depth: usize,
-    depth_limit: Option<usize>,
-    remaining_context_units: &mut Option<usize>,
-) -> PyResult<()> {
-    charge_context_value(value, remaining_context_units)?;
-    if value.is_instance_of::<PyString>()
-        || value.is_instance_of::<PyBytes>()
-        || value.is_instance_of::<PyByteArray>()
-    {
-        return Ok(());
-    }
-
-    let dataclass_fields = value
-        .getattr_opt(intern!(value.py(), "__dataclass_fields__"))
-        .ok()
-        .flatten();
-    let is_container = value.cast::<PySet>().is_ok()
-        || value.cast::<PyFrozenSet>().is_ok()
-        || value.cast::<PySequence>().is_ok()
-        || value.cast::<PyMapping>().is_ok();
-    if !is_container && dataclass_fields.is_none() {
-        return Ok(());
-    }
-
-    let depth = parent_depth + 1;
-    if depth_limit.is_some_and(|limit| depth > limit) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "tool execution context exceeds 64 container levels",
-        ));
-    }
-    if is_container {
-        validate_context_container_length(value, *remaining_context_units)?;
-    } else if let Some(fields) = &dataclass_fields {
-        validate_context_container_length(fields, *remaining_context_units)?;
-    }
-
-    let identity = value.as_ptr() as usize;
-    if !active_containers.insert(identity) {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Failed to convert to JSON: circular reference detected",
-        ));
-    }
-
-    let result = if let Ok(set) = value.cast::<PySet>() {
-        set.iter().try_for_each(|child| {
-            validate_acyclic(
-                &child,
-                active_containers,
-                depth,
-                depth_limit,
-                remaining_context_units,
-            )
-        })
-    } else if let Ok(set) = value.cast::<PyFrozenSet>() {
-        set.iter().try_for_each(|child| {
-            validate_acyclic(
-                &child,
-                active_containers,
-                depth,
-                depth_limit,
-                remaining_context_units,
-            )
-        })
-    } else if let Ok(sequence) = value.cast::<PySequence>() {
-        (0..sequence.len()?).try_for_each(|index| {
-            let child = sequence.get_item(index)?;
-            validate_acyclic(
-                &child,
-                active_containers,
-                depth,
-                depth_limit,
-                remaining_context_units,
-            )
-        })
-    } else if let Ok(mapping) = value.cast::<PyMapping>() {
-        let keys = mapping.keys()?;
-        let values = mapping.values()?;
-        keys.iter().chain(values.iter()).try_for_each(|child| {
-            validate_acyclic(
-                &child,
-                active_containers,
-                depth,
-                depth_limit,
-                remaining_context_units,
-            )
-        })
-    } else if let Some(fields) = dataclass_fields {
-        let fields = fields.cast::<PyDict>()?.keys();
-        let attributes = value
-            .getattr(intern!(value.py(), "__dict__"))?
-            .cast_into::<PyDict>()?;
-        fields.iter().try_for_each(|field| {
-            charge_context_value(&field, remaining_context_units)?;
-            if let Some(child) = attributes.get_item(&field)? {
-                validate_acyclic(
-                    &child,
-                    active_containers,
-                    depth,
-                    depth_limit,
-                    remaining_context_units,
-                )?;
-            }
-            Ok(())
-        })
-    } else {
-        Ok(())
-    };
-
-    active_containers.remove(&identity);
-    result
+pub(crate) fn depythonize<T: DeserializeOwned>(
+    obj: &Bound<'_, PyAny>,
+    describe: impl FnOnce(serde_json::Error) -> String,
+) -> PyResult<T> {
+    serde_json::from_value(py_to_json(obj)?).map_err(|error| PyValueError::new_err(describe(error)))
 }
 
 /// Convert a Python object to serde_json::Value via pythonize.
 pub fn py_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Json> {
-    validate_acyclic(obj, &mut HashSet::new(), 0, None, &mut None)?;
-    pythonize::depythonize(obj).map_err(|e| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("Failed to convert to JSON: {e}"))
-    })
+    JsonSnapshot::new(JsonSource::Value).capture(obj, 0)
+}
+
+pub(crate) fn py_tool_arguments_to_json(obj: &Bound<'_, PyAny>) -> PyResult<Json> {
+    JsonSnapshot::new(JsonSource::ToolArguments).capture(obj, 0)
+}
+
+fn depythonize_json(obj: &Bound<'_, PyAny>) -> PyResult<Json> {
+    pythonize::depythonize(obj).map_err(json_conversion_error)
+}
+
+fn json_conversion_error(error: impl std::fmt::Display) -> PyErr {
+    PyValueError::new_err(format!("Failed to convert to JSON: {error}"))
+}
+
+#[derive(Clone, Copy)]
+enum JsonSource {
+    ToolArguments,
+    Value,
+}
+
+impl JsonSource {
+    fn depth_exceeded(self) -> PyErr {
+        match self {
+            Self::ToolArguments => PyValueError::new_err(format!(
+                "tool arguments exceed maximum JSON nesting depth of {MAX_JSON_DEPTH} containers"
+            )),
+            Self::Value => json_conversion_error(JSON_DEPTH_EXCEEDED),
+        }
+    }
+
+    fn reserved_key(self) -> PyErr {
+        json_conversion_error(match self {
+            Self::ToolArguments => "reserved RawValue key in tool arguments",
+            Self::Value => "reserved RawValue key",
+        })
+    }
+}
+
+struct JsonSnapshot {
+    source: JsonSource,
+    active: HashSet<usize>,
+}
+
+impl JsonSnapshot {
+    fn new(source: JsonSource) -> Self {
+        Self {
+            source,
+            active: HashSet::new(),
+        }
+    }
+
+    fn capture(&mut self, value: &Bound<'_, PyAny>, parent_depth: usize) -> PyResult<Json> {
+        if value.is_none()
+            || value.is_instance_of::<PyBool>()
+            || value.is_instance_of::<PyInt>()
+            || value.is_instance_of::<PyFloat>()
+            || value.is_instance_of::<PyString>()
+            || value.is_instance_of::<PyBytes>()
+            || value.is_instance_of::<PyByteArray>()
+        {
+            return depythonize_json(value);
+        }
+
+        if parent_depth == MAX_JSON_DEPTH {
+            return Err(self.source.depth_exceeded());
+        }
+        let depth = parent_depth + 1;
+        let identity = value.as_ptr() as usize;
+        if !self.active.insert(identity) {
+            return Err(PyValueError::new_err(
+                "Failed to convert to JSON: circular reference detected",
+            ));
+        }
+        let snapshot = self.capture_container(value, depth);
+        self.active.remove(&identity);
+        snapshot
+    }
+
+    fn capture_container(&mut self, value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Json> {
+        let py = value.py();
+        if value.is_instance_of::<PySet>() || value.is_instance_of::<PyFrozenSet>() {
+            return self.capture_items(value.try_iter()?, depth);
+        }
+        // Match Pythonize's precedence for dictionaries and generic sequences.
+        if !value.is_instance_of::<PyDict>()
+            && let Ok(sequence) = value.cast::<PySequence>()
+        {
+            let items = (0..sequence.len()?).map(|index| sequence.get_item(index));
+            return self.capture_items(items, depth);
+        }
+        if let Ok(Some(fields)) = value.getattr_opt(intern!(py, "__dataclass_fields__")) {
+            let fields = fields.cast::<PyDict>()?.keys();
+            let attributes = value
+                .getattr(intern!(py, "__dict__"))?
+                .cast_into::<PyDict>()?;
+            let entries = fields.iter().map(|key| {
+                let child = attributes.get_item(&key)?.ok_or_else(|| {
+                    json_conversion_error(PyKeyError::new_err(key.clone().unbind()))
+                })?;
+                Ok((key, child))
+            });
+            return self.capture_entries(entries, depth);
+        }
+        if let Ok(mapping) = value.cast::<PyMapping>() {
+            // Use the same order and pairing as Pythonize's PyMappingAccess.
+            let keys = mapping.keys()?;
+            let values = mapping.values()?;
+            let entries = (0..mapping.len()?)
+                .map(|index| Ok((keys.get_item(index)?, values.get_item(index)?)));
+            return self.capture_entries(entries, depth);
+        }
+        let name = value.get_type().qualname()?;
+        Err(PyValueError::new_err(format!(
+            "Failed to convert to JSON: unsupported type {name}"
+        )))
+    }
+
+    fn capture_items<'py>(
+        &mut self,
+        items: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
+        depth: usize,
+    ) -> PyResult<Json> {
+        let mut values = Vec::new();
+        for item in items {
+            values.push(self.capture(&item?, depth)?);
+        }
+        Ok(Json::Array(values))
+    }
+
+    fn capture_entries<'py>(
+        &mut self,
+        entries: impl Iterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>,
+        depth: usize,
+    ) -> PyResult<Json> {
+        let mut fields = serde_json::Map::new();
+        for entry in entries {
+            let (key, child) = entry?;
+            let key = key.cast::<PyString>().map_err(json_conversion_error)?;
+            let key = key.to_cow().map_err(json_conversion_error)?;
+            if key == SERDE_JSON_RAW_VALUE_KEY {
+                return Err(self.source.reserved_key());
+            }
+            fields.insert(key.into_owned(), self.capture(&child, depth)?);
+        }
+        Ok(Json::Object(fields))
+    }
 }
 
 /// Convert bounded execution context before recursive JSON conversion can overflow.
@@ -227,7 +245,6 @@ fn context_json_snapshot(
     parent_depth: usize,
     remaining_bytes: &mut usize,
 ) -> PyResult<Json> {
-    use pyo3::exceptions::PyValueError;
     use pyo3::types::{PyBool, PyFloat, PyInt};
 
     fn charge(remaining: &mut usize, amount: usize) -> PyResult<()> {

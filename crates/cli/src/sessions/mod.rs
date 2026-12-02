@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
+use nemo_relay_runtime::api::llm::gateway::ResponseTelemetry;
 use nemo_relay_runtime::api::llm::{
     LlmAttributes, LlmCallEndParams, LlmHandle, LlmRequest, llm_call_end,
 };
@@ -16,6 +17,9 @@ use nemo_relay_runtime::api::llm::{LlmCallParams, llm_call};
 use nemo_relay_runtime::api::runtime::{
     PropagationContext, ScopeStackHandle, SubscriberDelivery, TASK_SCOPE_STACK, create_scope_stack,
     create_scope_stack_from_propagation, task_scope_push,
+};
+use nemo_relay_runtime::api::scope::gateway::{
+    pop_scope_with_response_delivery, push_scope_with_request_prompt,
 };
 use nemo_relay_runtime::api::scope::{
     EmitMarkEventParams, PopScopeParams, PushScopeParams, ScopeHandle, ScopeType,
@@ -26,7 +30,7 @@ use nemo_relay_runtime::api::tool::{
     tool_conditional_execution, tool_request_intercepts,
 };
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
 
 use crate::agents::shared::adapters::{SKILL_LOAD_SOURCE_KEY, SKILL_LOAD_SOURCE_PROMPT_EXPANSION};
 use crate::agents::shared::alignment::claude_code::RequestClass;
@@ -55,7 +59,6 @@ use crate::events::{
 
 const LLM_HINT_TTL: Duration = Duration::from_secs(300);
 const TOOL_HINT_TTL: Duration = Duration::from_secs(300);
-const LAST_OWNER_TTL: Duration = Duration::from_secs(300);
 const ROUTING_IDENTITY_HEADERS: &[&str] = &[
     "x-nemo-relay-session-id",
     "x-nemo-relay-agent-kind",
@@ -503,13 +506,20 @@ fn insert_routing_identity_header(headers: &mut Map<String, Value>, name: &str, 
 enum RootTurnState {
     #[default]
     Closed,
-    Open(OpenRootTurn),
+    Open(Box<OpenRootTurn>),
 }
 
 struct OpenRootTurn {
     scope_handle: ScopeHandle,
     prompt_state: RootTurnPromptState,
-    last_model_output: Option<Value>,
+    last_model_output: Option<TurnModelOutput>,
+    model_output_discarded_before: u64,
+}
+
+struct TurnModelOutput {
+    legacy_output: Value,
+    telemetry: Option<oneshot::Receiver<ResponseTelemetry>>,
+    call_sequence: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -521,11 +531,12 @@ enum RootTurnPromptState {
 
 impl RootTurnState {
     fn open(&mut self, scope_handle: ScopeHandle, prompt_state: RootTurnPromptState) {
-        *self = Self::Open(OpenRootTurn {
+        *self = Self::Open(Box::new(OpenRootTurn {
             scope_handle,
             prompt_state,
             last_model_output: None,
-        });
+            model_output_discarded_before: 0,
+        }));
     }
 
     fn is_open(&self) -> bool {
@@ -550,24 +561,41 @@ impl RootTurnState {
         true
     }
 
-    fn replace_model_output(&mut self, output: Value) -> Option<Value> {
+    fn replace_model_output(&mut self, output: TurnModelOutput) -> Option<TurnModelOutput> {
         match self {
+            Self::Open(turn) if output.call_sequence < turn.model_output_discarded_before => {
+                Some(output)
+            }
             Self::Open(turn) => turn.last_model_output.replace(output),
             Self::Closed => None,
         }
     }
 
-    fn take_model_output(&mut self) -> Option<Value> {
+    fn discard_model_output_before(&mut self, call_sequence: u64) -> Option<TurnModelOutput> {
         match self {
-            Self::Open(turn) => turn.last_model_output.take(),
+            Self::Open(turn) => {
+                turn.model_output_discarded_before =
+                    turn.model_output_discarded_before.max(call_sequence);
+                turn.last_model_output
+                    .take_if(|output| output.call_sequence < call_sequence)
+            }
             Self::Closed => None,
+        }
+    }
+
+    fn discard_model_output(&mut self) {
+        if let Self::Open(turn) = self {
+            turn.last_model_output = None;
         }
     }
 
     #[cfg(test)]
     fn model_output(&self) -> Option<&Value> {
         match self {
-            Self::Open(turn) => turn.last_model_output.as_ref(),
+            Self::Open(turn) => turn
+                .last_model_output
+                .as_ref()
+                .map(|output| &output.legacy_output),
             Self::Closed => None,
         }
     }
@@ -593,13 +621,26 @@ impl RootTurnState {
                 json!(turn.prompt_state == RootTurnPromptState::Observed);
             boundary_metadata = Some(metadata);
         }
-        let subscriber_delivery = pop_scope_with_subscriber_delivery(
+        let params = |output| {
             PopScopeParams::builder()
                 .handle_uuid(&turn.scope_handle.uuid)
                 .output(output)
                 .metadata_opt(boundary_metadata)
-                .build(),
-        )?;
+                .build()
+        };
+        let subscriber_delivery = match turn.last_model_output {
+            Some(TurnModelOutput {
+                legacy_output,
+                telemetry: Some(telemetry),
+                ..
+            }) => pop_scope_with_response_delivery(params(output), legacy_output, telemetry)?,
+            Some(TurnModelOutput {
+                legacy_output,
+                telemetry: None,
+                ..
+            }) => pop_scope_with_subscriber_delivery(params(legacy_output))?,
+            None => pop_scope_with_subscriber_delivery(params(output))?,
+        };
         Ok(Some(subscriber_delivery))
     }
 }
@@ -608,6 +649,7 @@ pub(super) struct Session {
     agent_kind: AgentKind,
     session_id: String,
     session_instance_identifier: uuid::Uuid,
+    gateway_call_sequence: u64,
     /// Set by `start_tool` when a request intercept rewrote the arguments; taken by the routing
     /// layer once the event batch has been applied, so the hook response can carry it back.
     tool_argument_transform: Option<ToolArgumentTransform>,
@@ -638,6 +680,7 @@ pub(super) struct Session {
     correlation: SessionCorrelation,
     last_activity: Instant,
     active_gateway_calls: usize,
+    discard_deferred: bool,
     active_subagent_gateway_calls: HashMap<String, usize>,
     config: SessionConfig,
 }
@@ -778,25 +821,50 @@ struct PendingToolHint {
 // session gate is held, without holding the directory lock shared by all sessions.
 struct PreparedGatewayResponse {
     hints: Vec<ToolHint>,
-    turn_output: Option<Value>,
+    turn_output: PreparedTurnOutput,
     collect_hints: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnOutputPolicy {
+    Keep,
+    Replace,
+    Discard,
+}
+
+enum PreparedTurnOutput {
+    Keep,
+    Replace { response: Value, call_sequence: u64 },
+    DiscardBefore { call_sequence: u64 },
 }
 
 impl PreparedGatewayResponse {
     fn new(
         response: Cow<'_, Value>,
-        owner_subagent_id: Option<&str>,
-        retain_turn_output: bool,
+        context: &GatewayCallContext,
+        turn_output: TurnOutputPolicy,
         collect_hints: bool,
     ) -> Self {
-        let hints = if collect_hints {
-            tool_hints_from_llm_response(&response, owner_subagent_id)
+        let mut hints = if collect_hints {
+            tool_hints_from_llm_response(&response, context.owner_subagent_identifier.as_deref())
         } else {
             Vec::new()
         };
+        let owner_ambiguous = !context.candidate_workers.is_empty();
+        for hint in &mut hints {
+            hint.owner_ambiguous = owner_ambiguous;
+        }
+        let call_sequence = context.call_sequence;
         Self {
             hints,
-            turn_output: retain_turn_output.then(|| response.into_owned()),
+            turn_output: match turn_output {
+                TurnOutputPolicy::Keep => PreparedTurnOutput::Keep,
+                TurnOutputPolicy::Replace => PreparedTurnOutput::Replace {
+                    response: response.into_owned(),
+                    call_sequence,
+                },
+                TurnOutputPolicy::Discard => PreparedTurnOutput::DiscardBefore { call_sequence },
+            },
             collect_hints,
         }
     }
@@ -807,42 +875,9 @@ struct ToolHint {
     tool_call_id: Option<String>,
     tool_name: Option<String>,
     subagent_id: Option<String>,
+    owner_ambiguous: bool,
     arguments: Value,
     source: String,
-}
-
-#[derive(Debug, Clone)]
-struct LastLlmOwner {
-    subagent_id: String,
-    updated_at: Instant,
-    // The source is exported in correlation metadata, which makes sticky ownership easier to audit
-    // in Phoenix when explicit gateway headers are absent.
-    source: LastLlmOwnerSource,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum LastLlmOwnerSource {
-    Llm,
-    Tool,
-    SubagentStart,
-}
-
-impl LastLlmOwnerSource {
-    const fn status(self) -> &'static str {
-        match self {
-            Self::Llm => "sticky_last_owner",
-            Self::Tool => "recent_tool_owner",
-            Self::SubagentStart => "subagent_start",
-        }
-    }
-
-    const fn metadata_source(self) -> Option<&'static str> {
-        match self {
-            Self::Llm => None,
-            Self::Tool => Some("tool_owner"),
-            Self::SubagentStart => Some("subagent_start"),
-        }
-    }
 }
 
 struct LlmOwnerResolution {
@@ -1016,18 +1051,27 @@ impl SessionManager {
         let session_gates = Arc::downgrade(&self.session_gates);
         let authenticated_owners = Arc::downgrade(&self.authenticated_owners);
         let alignment = Arc::downgrade(&self.alignment);
+        let completions = Arc::downgrade(&self.completions);
         let activity = self.session_activity.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(AGENT_IDLE_SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let (Some(inner), Some(session_gates), Some(authenticated_owners), Some(alignment)) = (
+                let (
+                    Some(inner),
+                    Some(session_gates),
+                    Some(authenticated_owners),
+                    Some(alignment),
+                    Some(completions),
+                ) = (
                     inner.upgrade(),
                     session_gates.upgrade(),
                     authenticated_owners.upgrade(),
                     alignment.upgrade(),
-                ) else {
+                    completions.upgrade(),
+                )
+                else {
                     break;
                 };
                 if activity.is_closing() {
@@ -1038,6 +1082,7 @@ impl SessionManager {
                     &session_gates,
                     &authenticated_owners,
                     &alignment,
+                    &completions,
                     &activity,
                 )
                 .close(session_now(), AGENT_IDLE_TIMEOUT, "idle_timeout")
@@ -1266,9 +1311,12 @@ impl SessionManager {
             drop(alignment_state);
             self.authorize_alias_owner(current_alias.as_ref(), authenticated)
                 .await?;
-            let alignment_state = self.alignment.lock().await;
+            let mut alignment_state = self.alignment.lock().await;
             if alignment_state.alias_for_session(original_session_id) != current_alias {
                 continue;
+            }
+            if matches!(&event, NormalizedEvent::AgentStarted(_)) {
+                alignment_state.forget_finished_child(original_session_id);
             }
             let (event, cleanup) = prepare_event_for_session(event, &alignment_state);
             return Ok(Some(RoutedHookEvent {
@@ -1431,13 +1479,18 @@ impl SessionManager {
             activity,
             self.gateway_preparing.clone(),
         );
+        self.recall_finished_child(in_flight.session_mut(), &mut start)
+            .await;
         let result = in_flight
             .session_mut()
             .prepare_gateway_call(start, headers)
             .await;
         match result {
             Ok(mut prep) => {
-                in_flight.gateway_call_prepared(prep.owner_subagent_id.clone());
+                in_flight.gateway_call_prepared(
+                    prep.owner_subagent_id.clone(),
+                    prep.context.candidate_workers.clone(),
+                );
                 prep.session_finish = if session_finish != GatewaySessionFinish::Close
                     && in_flight.session_mut().is_empty()
                 {
@@ -1456,6 +1509,50 @@ impl SessionManager {
                 }
                 Err(error)
             }
+        }
+    }
+
+    async fn recall_finished_child(&self, session: &mut Session, start: &mut LlmGatewayStart) {
+        let owner = {
+            let owners = self.authenticated_owners.lock().await;
+            match owners.get(&session.session_id) {
+                Some(owner) => Some(owner.clone()),
+                None => self
+                    .authenticated_reservations
+                    .lock()
+                    .await
+                    .get(&session.session_id)
+                    .map(|(owner, _)| owner.clone()),
+            }
+        };
+        if session.is_empty()
+            && self.alignment.lock().await.is_finished_child(
+                &session.session_id,
+                owner.as_deref(),
+                alignment::agent_kind_for_gateway_provider(&start.provider),
+            )
+        {
+            let child = session.session_id.clone();
+            session.recall_finished_subagent(&child);
+            start.subagent_id = Some(child);
+            return;
+        }
+        let Some(child) = start.subagent_id.as_deref() else {
+            return;
+        };
+        if session.subagents.contains_key(child)
+            || session.retiring_subagents.contains_key(child)
+            || session.completed_subagents.contains(child)
+        {
+            return;
+        }
+        if self.completions.lock().await.contains_child(
+            owner.as_deref(),
+            &session.session_id,
+            session.agent_kind,
+            child,
+        ) {
+            session.recall_finished_subagent(child);
         }
     }
 
@@ -1482,13 +1579,18 @@ impl SessionManager {
         }
         if session.gateway_worker_is_current(context) {
             session.touch_subagent_activity(context.owner_subagent_identifier.as_deref());
+            session.touch_activity();
         }
+        session.touch_candidate_workers(&context.candidate_workers);
         // A retired worker still owns its request reservation in this session.
-        session.finish_gateway_call(context.owner_subagent_identifier.as_deref());
+        session.finish_gateway_call(
+            context.owner_subagent_identifier.as_deref(),
+            &context.candidate_workers,
+        );
         let completed = sessions.get(session_id).is_some_and(|session| {
             session.active_gateway_calls == 0
                 && match finish {
-                    GatewaySessionFinish::Retain => false,
+                    GatewaySessionFinish::Retain => session.discard_deferred && session.is_empty(),
                     GatewaySessionFinish::PruneIfEmpty => session.is_empty(),
                     GatewaySessionFinish::Close => true,
                 }
@@ -1619,6 +1721,7 @@ impl SessionManager {
         &self,
         context: &GatewayCallContext,
         response: Cow<'_, Value>,
+        telemetry: Option<oneshot::Receiver<ResponseTelemetry>>,
     ) {
         // A prepared canonical session must never follow a newly assigned child alias.
         if self
@@ -1640,18 +1743,17 @@ impl SessionManager {
                 .get(session_id)
                 .map(|session| session.gateway_response_policy(context))
         };
-        let Some((retain_output, collect_hints)) = policy else {
+        let Some((turn_output, collect_hints)) = policy else {
             return;
         };
-        if !retain_output && !collect_hints {
+        if turn_output == TurnOutputPolicy::Keep && !collect_hints {
             return;
         }
-        let prepared =
-            PreparedGatewayResponse::new(response, owner_subagent_id, retain_output, collect_hints);
+        let prepared = PreparedGatewayResponse::new(response, context, turn_output, collect_hints);
         let previous_output = {
             let mut sessions = self.inner.lock().await;
             sessions.get_mut(session_id).and_then(|session| {
-                session.record_prepared_gateway_response(prepared, owner_subagent_id)
+                session.record_prepared_gateway_response(prepared, owner_subagent_id, telemetry)
             })
         };
         // Releasing a large previous response can also be costly. Drop it after
@@ -1665,6 +1767,7 @@ impl SessionManager {
         &self,
         context: &GatewayCallContext,
         response: &Value,
+        telemetry: &mut Option<oneshot::Receiver<ResponseTelemetry>>,
     ) -> bool {
         let Ok(alignment) = self.alignment.try_lock() else {
             return false;
@@ -1696,16 +1799,16 @@ impl SessionManager {
                 .get(session_id)
                 .map(|session| session.gateway_response_policy(context))
         };
-        let Some((retain_output, collect_hints)) = policy else {
+        let Some((turn_output, collect_hints)) = policy else {
             return true;
         };
-        if !retain_output && !collect_hints {
+        if turn_output == TurnOutputPolicy::Keep && !collect_hints {
             return true;
         }
         let prepared = PreparedGatewayResponse::new(
             Cow::Borrowed(response),
-            owner_subagent_id,
-            retain_output,
+            context,
+            turn_output,
             collect_hints,
         );
         let Ok(mut sessions) = self.inner.try_lock() else {
@@ -1714,7 +1817,7 @@ impl SessionManager {
             return false;
         };
         let previous_output = sessions.get_mut(session_id).and_then(|session| {
-            session.record_prepared_gateway_response(prepared, owner_subagent_id)
+            session.record_prepared_gateway_response(prepared, owner_subagent_id, telemetry.take())
         });
         drop(sessions);
         drop(previous_output);
@@ -1753,6 +1856,7 @@ impl SessionManager {
             &self.session_gates,
             &self.authenticated_owners,
             &self.alignment,
+            &self.completions,
             &self.session_activity,
         )
         .close(now, timeout, reason)
@@ -1939,6 +2043,7 @@ impl Session {
             agent_kind,
             session_id,
             session_instance_identifier: uuid::Uuid::now_v7(),
+            gateway_call_sequence: 0,
             tool_argument_transform: None,
             scope_stack: session_scope_stack(launcher_trace_parent.as_ref()),
             launcher_trace_parent,
@@ -1960,6 +2065,7 @@ impl Session {
             correlation: SessionCorrelation::default(),
             last_activity: session_now(),
             active_gateway_calls: 0,
+            discard_deferred: false,
             active_subagent_gateway_calls: HashMap::new(),
             config,
         }
@@ -1984,6 +2090,15 @@ impl Session {
             && self.tools.is_empty()
     }
 
+    fn holds_only_gateway_calls(&self) -> bool {
+        self.is_empty() && self.active_gateway_calls > 0
+    }
+
+    fn discard_after_hook(&mut self, session_ended: bool) -> bool {
+        self.discard_deferred = !session_ended && self.holds_only_gateway_calls();
+        self.is_empty() && !self.discard_deferred
+    }
+
     fn blocks_plugin_idle_shutdown(&self) -> bool {
         self.task_scope.is_some()
             || self.root_turn.is_open()
@@ -2006,6 +2121,17 @@ impl Session {
     fn touch_subagent_activity(&mut self, id: Option<&str>) {
         if let Some(subagent) = id.and_then(|id| self.subagents.get_mut(id)) {
             subagent.last_activity = session_now();
+        }
+    }
+
+    fn touch_candidate_workers(&mut self, candidate_workers: &[CandidateWorker]) {
+        let now = session_now();
+        for candidate in candidate_workers {
+            if let Some(worker) = self.subagents.get_mut(&candidate.identifier)
+                && worker.scope_handle.uuid == candidate.scope_identifier
+            {
+                worker.last_activity = now;
+            }
         }
     }
 
@@ -2125,19 +2251,35 @@ impl Session {
         ))
     }
 
+    fn recall_finished_subagent(&mut self, id: &str) {
+        if !self.subagents.contains_key(id) && !self.retiring_subagents.contains_key(id) {
+            self.completed_subagents.insert(id.to_owned());
+        }
+    }
+
+    fn has_finished_child(&self, event: &NormalizedEvent, child: Option<&str>) -> bool {
+        !matches!(event, NormalizedEvent::SubagentStarted(_))
+            && child.is_some_and(|id| self.completed_subagents.contains(id))
+    }
+
     fn begin_gateway_call(&mut self) {
-        self.touch_activity();
         self.active_gateway_calls += 1;
     }
 
-    fn finish_gateway_call(&mut self, owner_subagent_id: Option<&str>) {
-        self.touch_activity();
-        if let Some(id) = owner_subagent_id
-            && let Some(count) = self.active_subagent_gateway_calls.get_mut(id)
-        {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.active_subagent_gateway_calls.remove(id);
+    fn finish_gateway_call(
+        &mut self,
+        owner_subagent_id: Option<&str>,
+        candidate_workers: &[CandidateWorker],
+    ) {
+        let candidates = candidate_workers
+            .iter()
+            .map(|worker| worker.identifier.as_str());
+        for id in owner_subagent_id.into_iter().chain(candidates) {
+            if let Some(count) = self.active_subagent_gateway_calls.get_mut(id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.active_subagent_gateway_calls.remove(id);
+                }
             }
         }
         self.active_gateway_calls = self.active_gateway_calls.saturating_sub(1);
@@ -2174,34 +2316,7 @@ impl Session {
         &mut self,
         event: NormalizedEvent,
     ) -> Result<Option<SubscriberDelivery>, CliError> {
-        let child = match &event {
-            NormalizedEvent::PromptSubmitted(event)
-            | NormalizedEvent::TurnEnded(event)
-            | NormalizedEvent::TurnStarted(event)
-            | NormalizedEvent::Compaction(event)
-            | NormalizedEvent::Notification(event)
-            | NormalizedEvent::HookMark(event) => self.child_turn_owner(event),
-            NormalizedEvent::SubagentStarted(event) | NormalizedEvent::SubagentEnded(event) => {
-                Some(event.subagent_id.clone())
-            }
-            NormalizedEvent::LlmHint(event) => {
-                event.subagent_id.clone().or_else(|| event.agent_id.clone())
-            }
-            NormalizedEvent::ToolStarted(event) | NormalizedEvent::ToolEnded(event) => {
-                event.subagent_id.clone()
-            }
-            _ => None,
-        };
-        // Finished Codex children may deliver delayed hooks, including the hint preceding Stop.
-        // Ignore the entire event before it can revive a parent turn or refresh the idle clock.
-        if self.agent_kind == AgentKind::Codex
-            && !matches!(&event, NormalizedEvent::SubagentStarted(_))
-            && child
-                .as_ref()
-                .is_some_and(|id| self.completed_subagents.contains(id))
-        {
-            return Ok(None);
-        }
+        let child = completion::hook_child(&event);
         self.touch_activity();
         self.touch_subagent_activity(child.as_deref());
         let stack = self.scope_stack.clone();
@@ -2246,6 +2361,50 @@ impl Session {
             .await
     }
 
+    async fn apply_finished_child(
+        &mut self,
+        event: NormalizedEvent,
+    ) -> Result<Option<SubscriberDelivery>, CliError> {
+        let NormalizedEvent::ToolStarted(event) = event else {
+            return Ok(None);
+        };
+        if self
+            .recovered_tool_completions
+            .contains(&completion::recovered_tool_key(
+                &self.session_id,
+                &event.tool_call_id,
+            ))
+        {
+            return Ok(None);
+        }
+        let arguments = if event.arguments.is_null() {
+            self.cleanup_correlation_state();
+            self.matching_tool_hint_index(&event)
+                .map(|index| {
+                    self.correlation.pending_tool_hints[index]
+                        .hint
+                        .arguments
+                        .clone()
+                })
+                .unwrap_or(event.arguments)
+        } else {
+            event.arguments
+        };
+        let (_, rewrite) = TASK_SCOPE_STACK
+            .scope(
+                self.scope_stack.clone(),
+                Self::gate_tool(
+                    self.agent_kind,
+                    &event.tool_name,
+                    &event.tool_call_id,
+                    arguments,
+                ),
+            )
+            .await?;
+        self.tool_argument_transform = rewrite;
+        Ok(None)
+    }
+
     // Legacy manual-lifecycle gateway start used by tests. Production code uses
     // `prepare_gateway_call` + managed execution.
     #[cfg(test)]
@@ -2266,7 +2425,6 @@ impl Session {
                     &start.provider,
                     &start.request,
                     owner.decision.owner.subagent_id(),
-                    owner.decision.evidence.status(),
                 );
                 let metadata = self.merge_llm_identity_metadata(
                     merge_metadata(
@@ -2327,7 +2485,6 @@ impl Session {
                     && start.provider == "openai.responses"
                     && alignment::codex::is_thread_title_request(headers);
                 let internal_request = request_class.is_internal() || codex_title_request;
-                let record_task_response = !internal_request;
                 let mut attributes = LlmAttributes::empty();
                 if start.streaming {
                     attributes |= LlmAttributes::STREAMING;
@@ -2339,6 +2496,11 @@ impl Session {
                 } else {
                     self.resolve_llm_owner(&start)
                 };
+                let owner_finished = owner.decision.owner.is_finished();
+                if !owner_finished {
+                    self.touch_activity();
+                }
+                let record_task_response = !internal_request && !owner_finished;
                 if record_task_response {
                     self.close_codex_mcp_results(&start, owner.decision.owner.subagent_id())?;
                     self.ensure_turn_started_for_gateway(&start, &mut owner)?;
@@ -2346,7 +2508,6 @@ impl Session {
                         &start.provider,
                         &start.request,
                         owner.decision.owner.subagent_id(),
-                        owner.decision.evidence.status(),
                     );
                 }
                 self.touch_subagent_activity(owner.decision.owner.subagent_id());
@@ -2384,15 +2545,27 @@ impl Session {
                         metadata: &metadata,
                     },
                 );
-                if let Some(id) = owner.decision.owner.subagent_id() {
+                let candidate_workers = self.candidate_workers(owner.decision.evidence);
+                let candidates = candidate_workers
+                    .iter()
+                    .map(|worker| worker.identifier.as_str());
+                for id in owner
+                    .decision
+                    .owner
+                    .subagent_id()
+                    .into_iter()
+                    .chain(candidates)
+                {
                     *self
                         .active_subagent_gateway_calls
                         .entry(id.to_owned())
                         .or_default() += 1;
                 }
+                self.gateway_call_sequence += 1;
                 Ok(GatewayCallPrep {
                     context: self.gateway_call_context(
                         owner.decision.owner.subagent_id(),
+                        candidate_workers,
                         owner.parent.as_ref().map(|parent| parent.uuid),
                     ),
                     scope_stack: stack.clone(),
@@ -2410,7 +2583,7 @@ impl Session {
             })
             .await;
         if result.is_err() {
-            self.finish_gateway_call(None);
+            self.finish_gateway_call(None, &[]);
         }
         result
     }
@@ -2549,7 +2722,7 @@ impl Session {
         self.ensure_turn_started(event_metadata)
     }
 
-    /// Open a parent turn when gateway traffic is not already owned by a live child.
+    /// Open a parent turn when gateway traffic is not already owned by a child.
     fn ensure_turn_started_for_gateway(
         &mut self,
         start: &LlmGatewayStart,
@@ -2598,15 +2771,18 @@ impl Session {
             metadata["gen_ai.agent.name"] = json!(agent_name);
         }
         let turn_name = self.turn_scope_name();
-        let scope = push_scope(
-            PushScopeParams::builder()
-                .name(turn_name.as_str())
-                .scope_type(ScopeType::Custom)
-                .parent_opt(self.task_scope.as_ref().or(self.agent_scope.as_ref()))
-                .metadata(metadata)
-                .input(input)
-                .build(),
-        )?;
+        let params = PushScopeParams::builder()
+            .name(turn_name.as_str())
+            .scope_type(ScopeType::Custom)
+            .parent_opt(self.task_scope.as_ref().or(self.agent_scope.as_ref()))
+            .metadata(metadata)
+            .input(input)
+            .build();
+        let scope = if turn_source == "gateway_request" {
+            push_scope_with_request_prompt(params)?
+        } else {
+            push_scope(params)?
+        };
         let prompt_state = match turn_source {
             "gateway_request" => RootTurnPromptState::GatewayAwaitingPrompt,
             "user_prompt" => RootTurnPromptState::Observed,
@@ -3003,7 +3179,7 @@ impl Session {
         }
         // A failed boundary is authoritative even if an earlier model call succeeded.
         if event.metadata["otel.status_code"] == "ERROR" {
-            drop(self.root_turn.take_model_output());
+            self.root_turn.discard_model_output();
         }
         let (_, subscriber_delivery) = self
             .close_turn(event.payload, Some(event.metadata), "closed_by_turn_end")
@@ -3068,7 +3244,6 @@ impl Session {
             self.clear_correlation_state();
             return Ok((closed_subagents, child_delivery));
         }
-        let output = self.root_turn.take_model_output().unwrap_or(output);
         self.clear_correlation_state();
         let subscriber_delivery = self.close_turn_scope(output, boundary_metadata)?;
         Ok((closed_subagents, subscriber_delivery))
@@ -3284,7 +3459,6 @@ impl Session {
         if self.subagents.contains_key(&event.subagent_id) {
             return Ok(());
         }
-        let has_parallel_sibling = !self.subagents.is_empty();
         let parent_scope = self
             .task_scope
             .clone()
@@ -3325,9 +3499,6 @@ impl Session {
             })
             .await?;
         self.completed_subagents.remove(&subagent_id);
-        if has_parallel_sibling {
-            self.set_last_subagent_start_owner(Some(subagent_id.clone()));
-        }
         self.subagent_stack.push(subagent_id.clone());
         self.subagents.insert(
             subagent_id,
@@ -3341,23 +3512,13 @@ impl Session {
         Ok(())
     }
 
-    // Ends a subagent by id. Unknown endings usually become mark events, while duplicate endings for
-    // a subagent already closed by another provider-specific completion signal are ignored. Claude
+    // Ends a subagent by id. Unknown endings usually become mark events. Claude
     // Code can also report late orphan stops after a turn has closed; those are logged and ignored
     // when there is no active turn so they cannot create lifecycle-only traces.
     async fn end_subagent(
         &mut self,
         event: SubagentEvent,
     ) -> Result<Option<SubscriberDelivery>, CliError> {
-        if self.completed_subagents.contains(&event.subagent_id)
-            && event
-                .metadata
-                .get("subagent_id_generated")
-                .and_then(Value::as_bool)
-                != Some(true)
-        {
-            return Ok(None);
-        }
         if !self.subagents.contains_key(&event.subagent_id)
             && !self.retiring_subagents.contains_key(&event.subagent_id)
         {
@@ -3547,6 +3708,38 @@ impl Session {
         )
     }
 
+    async fn gate_tool(
+        agent_kind: AgentKind,
+        tool_name: &str,
+        tool_call_id: &str,
+        arguments: Value,
+    ) -> Result<(Value, Option<ToolArgumentTransform>), CliError> {
+        tool_conditional_execution(tool_name, &arguments).await?;
+
+        // Guardrails decide whether the call runs; request intercepts decide what it runs with.
+        // Only worth running for a harness that can actually execute the rewrite -- see
+        // `AgentKind::applies_tool_argument_transforms`. The transformed arguments become the
+        // span's arguments too, so the trace records what will execute rather than what was
+        // proposed.
+        //
+        // The verdict above is on the arguments the harness proposed, and the chain is
+        // deliberately not re-run on the rewrite. That is the order a managed `tool_call_execute`
+        // uses, so a hook-driven tool call is gated exactly as an in-process one is. An intercept
+        // is policy, not something policy has to defend against -- re-deciding here would fork
+        // the middleware contract for one harness, and would evaluate every conditional guardrail
+        // twice, emitting two guardrail scope pairs and billing an LLM-judge guardrail twice for
+        // one call.
+        if !agent_kind.applies_tool_argument_transforms() {
+            return Ok((arguments, None));
+        }
+        let transformed = tool_request_intercepts(tool_name, arguments.clone()).await?;
+        let rewrite = (transformed != arguments).then(|| ToolArgumentTransform {
+            tool_call_id: tool_call_id.to_owned(),
+            arguments: transformed.clone(),
+        });
+        Ok((transformed, rewrite))
+    }
+
     // Starts a tool call under its calling tool, explicit subagent, or current turn
     // scope. Duplicate tool IDs are ignored so repeated pre-tool hooks do not create parallel
     // handles for one agent tool invocation.
@@ -3578,35 +3771,13 @@ impl Session {
         } else {
             event.arguments
         };
-        tool_conditional_execution(event.tool_name.as_str(), &arguments).await?;
-
-        // Guardrails decide whether the call runs; request intercepts decide what it runs with.
-        // Only worth running for a harness that can actually execute the rewrite -- see
-        // `AgentKind::applies_tool_argument_transforms`. The transformed arguments become the
-        // span's arguments too, so the trace records what will execute rather than what was
-        // proposed.
-        //
-        // The verdict above is on the arguments the harness proposed, and the chain is
-        // deliberately not re-run on the rewrite. That is the order a managed `tool_call_execute`
-        // uses, so a hook-driven tool call is gated exactly as an in-process one is. An intercept
-        // is policy, not something policy has to defend against -- re-deciding here would fork
-        // the middleware contract for one harness, and would evaluate every conditional guardrail
-        // twice, emitting two guardrail scope pairs and billing an LLM-judge guardrail twice for
-        // one call.
-        let mut rewrite = None;
-        let arguments = if self.agent_kind.applies_tool_argument_transforms() {
-            let transformed =
-                tool_request_intercepts(event.tool_name.as_str(), arguments.clone()).await?;
-            if transformed != arguments {
-                rewrite = Some(ToolArgumentTransform {
-                    tool_call_id: event.tool_call_id.clone(),
-                    arguments: transformed.clone(),
-                });
-            }
-            transformed
-        } else {
-            arguments
-        };
+        let (arguments, rewrite) = Self::gate_tool(
+            self.agent_kind,
+            &event.tool_name,
+            &event.tool_call_id,
+            arguments,
+        )
+        .await?;
 
         let parent_tool = self.pi_parent_tool_scope(&event.metadata);
         let active_tool_arguments = arguments.clone();
@@ -3625,7 +3796,6 @@ impl Session {
             owner.decision.owner.subagent_id(),
             owner.parent.as_ref(),
         );
-        self.set_last_tool_owner(owner.decision.owner.subagent_id().map(ToOwned::to_owned));
         let handle = tool_call(
             ToolCallParams::builder()
                 .name(event.tool_name.as_str())
@@ -3729,11 +3899,6 @@ impl Session {
                 .metadata(tool_end_metadata(metadata, event.status.as_deref()))
                 .build(),
         )?;
-        self.set_last_tool_owner(
-            event
-                .subagent_id
-                .filter(|id| self.subagents.contains_key(id)),
-        );
         match completed_agent_subagent_id {
             Some(id) => {
                 self.close_subagent_scope(&id, event.result, Some(event.metadata))
@@ -3852,14 +4017,14 @@ impl Session {
         Ok(())
     }
 
-    // Prunes expired LLM hints and sticky owner state. The TTLs prevent old hook activity from
+    // Prunes expired LLM and tool hints. The TTLs prevent old hook activity from
     // incorrectly capturing later gateway calls when agents reuse a process or session id.
     fn cleanup_correlation_state(&mut self) {
         self.correlation.cleanup(session_now());
     }
 
     // Resolves the parent scope for a gateway LLM call. The precedence is explicit subagent header,
-    // single pending hint, uniquely matched hint, sticky last owner, sole active subagent, then agent
+    // single pending hint, uniquely matched hint, request affinity, sole active subagent, then agent
     // fallback; ambiguous hints intentionally fall back to the agent and are reported in metadata.
     fn resolve_llm_owner(&mut self, start: &LlmGatewayStart) -> LlmOwnerResolution {
         self.cleanup_correlation_state();
@@ -3873,7 +4038,6 @@ impl Session {
             &start.request,
             &self.session_id,
         ) {
-            self.set_last_llm_owner(None);
             return LlmOwnerResolution {
                 parent: self.root_work_scope(),
                 decision: OwnershipDecision::new(None, OwnershipEvidence::RootRequestPayload),
@@ -3890,9 +4054,6 @@ impl Session {
         if let Some(resolution) = self.request_affinity_owner(start) {
             return resolution;
         }
-        if let Some(resolution) = self.sticky_llm_owner() {
-            return resolution;
-        }
         if let Some(resolution) = self.sole_subagent_owner() {
             return resolution;
         }
@@ -3900,14 +4061,12 @@ impl Session {
         self.fallback_llm_owner()
     }
 
-    // Uses an explicit gateway subagent id when it names an active subagent. Unknown ids do not
-    // produce an explicit result because the caller should still have a chance to use hint-based
-    // or fallback ownership.
-    fn explicit_llm_owner(&mut self, start: &LlmGatewayStart) -> Option<LlmOwnerResolution> {
-        if let Some(subagent_id) = &start.subagent_id
-            && let Some(scope) = self.child_work_scope(subagent_id)
-        {
-            self.set_last_llm_owner(Some(subagent_id.clone()));
+    // Uses an explicit gateway subagent id when it names an active or finished subagent. Unknown
+    // ids do not produce an explicit result because the caller should still have a chance to use
+    // hint-based or fallback ownership.
+    fn explicit_llm_owner(&self, start: &LlmGatewayStart) -> Option<LlmOwnerResolution> {
+        let subagent_id = start.subagent_id.as_ref()?;
+        if let Some(scope) = self.child_work_scope(subagent_id) {
             return Some(LlmOwnerResolution {
                 parent: Some(scope),
                 decision: OwnershipDecision::new(
@@ -3918,7 +4077,21 @@ impl Session {
                 metadata: self.subagent_llm_metadata(subagent_id),
             });
         }
-        None
+        self.finished_llm_owner(subagent_id)
+    }
+
+    fn finished_llm_owner(&self, subagent_id: &str) -> Option<LlmOwnerResolution> {
+        self.completed_subagents
+            .contains(subagent_id)
+            .then(|| LlmOwnerResolution {
+                parent: self.root_work_scope(),
+                decision: OwnershipDecision::finished(
+                    subagent_id.to_owned(),
+                    OwnershipEvidence::GatewayHeader,
+                ),
+                hint: None,
+                metadata: Value::Null,
+            })
     }
 
     // Consumes a sole pending hint without scoring. A single hint is unambiguous even when it only
@@ -3941,7 +4114,7 @@ impl Session {
         None
     }
 
-    // Reuses a learned request affinity before falling back to the session-global sticky owner.
+    // Reuses a learned request affinity before falling back to the sole active subagent.
     // The key is derived from provider request payloads, not a harness-specific field, so it can
     // pair unhinted Anthropic Messages, OpenAI Chat Completions, and OpenAI Responses calls with
     // the subagent that first owned the same coding task.
@@ -3960,7 +4133,6 @@ impl Session {
                 return None;
             }
         };
-        self.set_last_llm_owner(Some(subagent_id.clone()));
         Some(LlmOwnerResolution {
             parent: Some(parent),
             decision: OwnershipDecision::new(
@@ -3972,44 +4144,21 @@ impl Session {
         })
     }
 
-    // Reuses the previous LLM owner while its TTL is valid and its scope can still be resolved.
-    // This covers agents that emit one hint followed by a cluster of related provider calls.
-    fn sticky_llm_owner(&self) -> Option<LlmOwnerResolution> {
-        if let Some(owner) = self.correlation.last_llm_owner.as_ref()
-            && let Some(parent) = self.child_work_scope(&owner.subagent_id)
-        {
-            return Some(LlmOwnerResolution {
-                parent: Some(parent),
-                decision: OwnershipDecision::new(
-                    Some(owner.subagent_id.clone()),
-                    OwnershipEvidence::Sticky(owner.source),
-                ),
-                hint: None,
-                metadata: self.subagent_llm_metadata(&owner.subagent_id),
-            });
-        }
-        None
-    }
-
     // Assigns an unhinted gateway call to the only active subagent. Multiple active subagents are
     // deliberately not guessed here; those cases fall back to the turn scope with ambiguity
     // metadata.
-    fn sole_subagent_owner(&mut self) -> Option<LlmOwnerResolution> {
+    fn sole_subagent_owner(&self) -> Option<LlmOwnerResolution> {
         if self.subagents.len() == 1
             && let Some((subagent_id, subagent)) = self.subagents.iter().next()
         {
-            let subagent_id = subagent_id.clone();
-            let scope = subagent.work_scope().clone();
-            let metadata = self.subagent_llm_metadata(&subagent_id);
-            self.set_last_llm_owner(Some(subagent_id.clone()));
             return Some(LlmOwnerResolution {
-                parent: Some(scope),
+                parent: Some(subagent.work_scope().clone()),
                 decision: OwnershipDecision::new(
-                    Some(subagent_id),
+                    Some(subagent_id.clone()),
                     OwnershipEvidence::SoleActiveSubagent,
                 ),
                 hint: None,
-                metadata,
+                metadata: self.subagent_llm_metadata(subagent_id),
             });
         }
         None
@@ -4022,7 +4171,7 @@ impl Session {
             parent: self.root_work_scope(),
             decision: OwnershipDecision::new(
                 None,
-                if self.correlation.pending_llm_hints.is_empty() {
+                if self.correlation.pending_llm_hints.is_empty() && self.subagents.len() < 2 {
                     OwnershipEvidence::AgentFallback
                 } else {
                     OwnershipEvidence::AmbiguousFallback
@@ -4033,20 +4182,23 @@ impl Session {
         }
     }
 
-    // Side requests must not consume conversation hints or change the sticky owner.
+    // Side requests must not consume conversation hints.
     fn internal_llm_owner(&self, start: &LlmGatewayStart) -> LlmOwnerResolution {
-        if let Some(id) = start.subagent_id.as_deref()
-            && let Some(parent) = self.child_work_scope(id)
-        {
-            return LlmOwnerResolution {
-                parent: Some(parent),
-                decision: OwnershipDecision::new(
-                    Some(id.to_string()),
-                    OwnershipEvidence::GatewayHeader,
-                ),
-                hint: None,
-                metadata: self.subagent_llm_metadata(id),
-            };
+        if let Some(id) = start.subagent_id.as_deref() {
+            if let Some(parent) = self.child_work_scope(id) {
+                return LlmOwnerResolution {
+                    parent: Some(parent),
+                    decision: OwnershipDecision::new(
+                        Some(id.to_string()),
+                        OwnershipEvidence::GatewayHeader,
+                    ),
+                    hint: None,
+                    metadata: self.subagent_llm_metadata(id),
+                };
+            }
+            if let Some(resolution) = self.finished_llm_owner(id) {
+                return resolution;
+            }
         }
         LlmOwnerResolution {
             parent: self.root_work_scope(),
@@ -4073,7 +4225,7 @@ impl Session {
     // currently active, the LLM is attached to the turn scope but the hint metadata is still
     // preserved for correlation diagnostics.
     fn resolution_from_hint(
-        &mut self,
+        &self,
         hint: LlmHintEvent,
         selection: HintSelection,
     ) -> LlmOwnerResolution {
@@ -4089,9 +4241,6 @@ impl Session {
             },
             None => (self.root_work_scope(), None, Value::Null),
         };
-        if parent.is_some() {
-            self.set_last_llm_owner(subagent_id.clone());
-        }
         let evidence = OwnershipEvidence::hint(
             selection,
             hinted_subagent_id.is_some() && subagent_id.is_none(),
@@ -4117,38 +4266,15 @@ impl Session {
         self.correlation.matching_hint_index(start)
     }
 
-    // Records the most recent LLM owner with a timestamp so nearby gateway calls can inherit the
-    // same parent scope when explicit IDs and hints are absent.
-    fn set_last_llm_owner(&mut self, subagent_id: Option<String>) {
-        self.correlation.set_last_llm_owner(subagent_id);
-    }
-
-    // Records explicit or hint-resolved tool ownership as a short-lived cue for the next unhinted
-    // LLM call. Coding-agent hooks often identify tool ownership more reliably than provider
-    // requests, especially for subagents that do not propagate gateway headers.
-    fn set_last_tool_owner(&mut self, subagent_id: Option<String>) {
-        self.correlation.set_last_tool_owner(subagent_id);
-    }
-
-    // Parallel subagent starts are a weak but useful ownership signal: if a new worker starts while
-    // siblings are active and the next LLM lacks headers/hints, prefer the newest worker over the
-    // root agent. Single-subagent ownership is handled by `sole_subagent_owner`.
-    fn set_last_subagent_start_owner(&mut self, subagent_id: Option<String>) {
-        self.correlation.set_last_subagent_start_owner(subagent_id);
-    }
-
-    // Learns a subagent owner from high-confidence LLM resolutions only. Tool-owned and sticky
-    // resolutions are intentionally excluded because they are the ambiguous path this affinity map
-    // is meant to correct when multiple coding-agent workers share a root session.
+    // Learns a subagent owner from LLM calls resolved to a subagent.
     fn record_llm_request_affinity(
         &mut self,
         provider: &str,
         request: &LlmRequest,
         subagent_id: Option<&str>,
-        status: &str,
     ) {
         self.correlation
-            .record_request_affinity(provider, request, subagent_id, status);
+            .record_request_affinity(provider, request, subagent_id);
     }
 
     // Records tool-call suggestions from LLM responses as private correlation hints. These hints
@@ -4161,10 +4287,9 @@ impl Session {
     ) {
         // An in-flight gateway response can arrive after SubagentStop removed its owner.
         // Do not let its tool suggestions become hints for unrelated parent work.
-        if self.agent_kind == AgentKind::Codex
-            && owner_subagent_id
-                .as_ref()
-                .is_some_and(|id| self.completed_subagents.contains(id))
+        if owner_subagent_id
+            .as_ref()
+            .is_some_and(|id| self.completed_subagents.contains(id))
         {
             return;
         }
@@ -4181,6 +4306,7 @@ impl Session {
     fn gateway_call_context(
         &self,
         owner_subagent_identifier: Option<&str>,
+        candidate_workers: Vec<CandidateWorker>,
         original_parent_identifier: Option<uuid::Uuid>,
     ) -> GatewayCallContext {
         GatewayCallContext {
@@ -4190,46 +4316,72 @@ impl Session {
             worker_scope_identifier: owner_subagent_identifier
                 .and_then(|identifier| self.subagents.get(identifier))
                 .map(|worker| worker.scope_handle.uuid),
+            candidate_workers,
             original_parent_identifier,
+            call_sequence: self.gateway_call_sequence,
         }
     }
 
+    fn candidate_workers(&self, evidence: OwnershipEvidence) -> Vec<CandidateWorker> {
+        if !matches!(evidence, OwnershipEvidence::AmbiguousFallback) {
+            return Vec::new();
+        }
+        self.subagents
+            .iter()
+            .map(|(identifier, worker)| CandidateWorker {
+                identifier: identifier.clone(),
+                scope_identifier: worker.scope_handle.uuid,
+            })
+            .collect()
+    }
+
     fn gateway_worker_is_current(&self, context: &GatewayCallContext) -> bool {
+        let worker_scope = |identifier: &str| {
+            self.subagents
+                .get(identifier)
+                .map(|worker| worker.scope_handle.uuid)
+        };
         context
             .owner_subagent_identifier
             .as_deref()
             .is_none_or(|identifier| {
-                self.subagents.get(identifier).is_some_and(|worker| {
-                    Some(worker.scope_handle.uuid) == context.worker_scope_identifier
-                })
+                worker_scope(identifier).is_some()
+                    && worker_scope(identifier) == context.worker_scope_identifier
+            })
+            && context.candidate_workers.iter().all(|candidate| {
+                worker_scope(&candidate.identifier) == Some(candidate.scope_identifier)
             })
     }
 
-    fn gateway_response_policy(&self, context: &GatewayCallContext) -> (bool, bool) {
-        if self.session_instance_identifier != context.session_instance_identifier
-            || !self.gateway_worker_is_current(context)
-        {
-            return (false, false);
+    fn gateway_response_policy(&self, context: &GatewayCallContext) -> (TurnOutputPolicy, bool) {
+        if self.session_instance_identifier != context.session_instance_identifier {
+            return (TurnOutputPolicy::Keep, false);
         }
-        let owner_subagent_id = context.owner_subagent_identifier.as_deref();
-        if owner_subagent_id.is_none()
-            && (context.original_parent_identifier.is_none()
-                || self.root_turn.handle().map(|turn| turn.uuid)
-                    != context.original_parent_identifier)
-        {
-            return (false, false);
+        let worker_is_current = self.gateway_worker_is_current(context);
+        if context.owner_subagent_identifier.is_some() {
+            return (TurnOutputPolicy::Keep, worker_is_current);
         }
-        let retain_output = owner_subagent_id.is_none() && self.root_turn.is_open();
-        let collect_hints = !(self.agent_kind == AgentKind::Codex
-            && owner_subagent_id.is_some_and(|id| self.completed_subagents.contains(id)));
-        (retain_output, collect_hints)
+        if !context.original_parent_identifier.is_some_and(|parent| {
+            self.root_turn
+                .handle()
+                .is_some_and(|turn| turn.uuid == parent)
+        }) {
+            return (TurnOutputPolicy::Keep, false);
+        }
+        let turn_output = if context.candidate_workers.is_empty() {
+            TurnOutputPolicy::Replace
+        } else {
+            TurnOutputPolicy::Discard
+        };
+        (turn_output, worker_is_current)
     }
 
     fn record_prepared_gateway_response(
         &mut self,
         prepared: PreparedGatewayResponse,
         owner_subagent_id: Option<&str>,
-    ) -> Option<Value> {
+        telemetry: Option<oneshot::Receiver<ResponseTelemetry>>,
+    ) -> Option<TurnModelOutput> {
         self.touch_subagent_activity(owner_subagent_id);
         if prepared.collect_hints {
             self.cleanup_correlation_state();
@@ -4241,9 +4393,20 @@ impl Session {
                     .map(|hint| PendingToolHint { hint, inserted_at }),
             );
         }
-        prepared
-            .turn_output
-            .and_then(|output| self.root_turn.replace_model_output(output))
+        match prepared.turn_output {
+            PreparedTurnOutput::Keep => None,
+            PreparedTurnOutput::Replace {
+                response,
+                call_sequence,
+            } => self.root_turn.replace_model_output(TurnModelOutput {
+                legacy_output: response,
+                telemetry,
+                call_sequence,
+            }),
+            PreparedTurnOutput::DiscardBefore { call_sequence } => {
+                self.root_turn.discard_model_output_before(call_sequence)
+            }
+        }
     }
 
     // Remembers the latest completed LLM response owned by the turn or root Agent scope so the
@@ -4260,7 +4423,11 @@ impl Session {
         let retain_turn_output = owner_subagent_id.is_none() && self.root_turn.is_open();
         self.add_tool_hints_from_llm_response(&response, owner_subagent_id);
         if retain_turn_output {
-            drop(self.root_turn.replace_model_output(response.into_owned()));
+            drop(self.root_turn.replace_model_output(TurnModelOutput {
+                legacy_output: response.into_owned(),
+                telemetry: None,
+                call_sequence: self.gateway_call_sequence,
+            }));
         }
     }
 
@@ -4331,10 +4498,14 @@ impl Session {
             },
             None => (self.root_work_scope(), None),
         };
-        let evidence = OwnershipEvidence::hint(
-            selection,
-            hint.subagent_id.is_some() && subagent_id.is_none(),
-        );
+        let evidence = if hint.owner_ambiguous {
+            OwnershipEvidence::AmbiguousFallback
+        } else {
+            OwnershipEvidence::hint(
+                selection,
+                hint.subagent_id.is_some() && subagent_id.is_none(),
+            )
+        };
         ToolOwnerResolution {
             parent,
             decision: OwnershipDecision::new(subagent_id, evidence),
